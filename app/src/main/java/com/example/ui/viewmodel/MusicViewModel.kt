@@ -5,17 +5,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AudioTrackStatEntity
+import com.example.data.local.PersistedMediaFolderEntity
 import com.example.data.local.UserMusicPlaylistEntity
 import com.example.data.media.AudioTrackItem
 import com.example.data.media.LocalMediaRepository
 import com.example.data.media.MusicSortOrder
 import com.example.data.preferences.SettingsRepository
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -34,15 +35,25 @@ class MusicViewModel(
 ) : ViewModel() {
 
     private val _selectedSubTab = MutableStateFlow(MusicSubTab.EXPLORE)
+    private val _selectedCollectionKey = MutableStateFlow<String?>(null)
     private val _searchQuery = MutableStateFlow("")
     private val _sortOrder = MutableStateFlow(MusicSortOrder.TITLE_ASC)
     private val _hasPermissionState = MutableStateFlow(localMediaRepository.hasAudioPermission())
 
     val selectedSubTab: StateFlow<MusicSubTab> = _selectedSubTab.asStateFlow()
+    val selectedCollectionKey: StateFlow<String?> = _selectedCollectionKey.asStateFlow()
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
     val sortOrder: StateFlow<MusicSortOrder> = _sortOrder.asStateFlow()
     val hasPermission: StateFlow<Boolean> = _hasPermissionState.asStateFlow()
     val isScanning: StateFlow<Boolean> = localMediaRepository.isScanningAudio
+
+    val hasPromptedAudioPermission: StateFlow<Boolean?> = settingsRepository.settingsFlow
+        .map<_, Boolean?> { it.hasPromptedAudioPermission }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val linkedAudioFolders: StateFlow<List<PersistedMediaFolderEntity>> = localMediaRepository.observePersistedFolders()
+        .map { list -> list.filter { it.mediaKind == "AUDIO" || it.mediaKind == "ALL" } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val filteredTracks: StateFlow<List<AudioTrackItem>> = combine(
         localMediaRepository.audioTracks,
@@ -54,7 +65,8 @@ class MusicViewModel(
             tracks.filter {
                 it.title.lowercase().contains(q) ||
                     it.artist.lowercase().contains(q) ||
-                    it.album.lowercase().contains(q)
+                    it.album.lowercase().contains(q) ||
+                    it.folderName.lowercase().contains(q)
             }
         }
         when (sort) {
@@ -89,6 +101,24 @@ class MusicViewModel(
         }
     }
 
+    fun markAudioPermissionPrompted() {
+        viewModelScope.launch {
+            settingsRepository.markAudioPermissionPrompted()
+        }
+    }
+
+    fun linkAudioFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            localMediaRepository.linkMediaFolder(treeUri, "AUDIO")
+        }
+    }
+
+    fun removeLinkedFolder(treeUri: String) {
+        viewModelScope.launch {
+            localMediaRepository.removeLinkedFolder(treeUri)
+        }
+    }
+
     fun importPickedAudio(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -98,6 +128,15 @@ class MusicViewModel(
 
     fun selectSubTab(tab: MusicSubTab) {
         _selectedSubTab.value = tab
+        _selectedCollectionKey.value = null
+    }
+
+    fun openCollection(key: String) {
+        _selectedCollectionKey.value = key
+    }
+
+    fun closeCollection() {
+        _selectedCollectionKey.value = null
     }
 
     fun updateSearch(query: String) {

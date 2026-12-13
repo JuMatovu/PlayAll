@@ -42,12 +42,14 @@ import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VideoLibrary
@@ -55,6 +57,7 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -90,6 +93,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -120,7 +126,10 @@ fun VideosScreen(
     bottomContentPadding: Dp
 ) {
     val tokens = LocalPlayAllTokens.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val videos by viewModel.videos.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val linkedVideoFolders by viewModel.linkedVideoFolders.collectAsStateWithLifecycle()
     val allProgress by viewModel.allProgress.collectAsStateWithLifecycle()
     val selectedFolder by viewModel.selectedFolder.collectAsStateWithLifecycle()
     val vaultUnlocked by viewModel.vaultUnlocked.collectAsStateWithLifecycle()
@@ -132,6 +141,14 @@ fun VideosScreen(
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
 
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.linkVideoFolder(treeUri)
+        }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
     ) { uris ->
@@ -142,6 +159,20 @@ fun VideosScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         viewModel.importPickedVideos(uris)
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshVideos()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshVideos()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     if (activeVideo != null) {
@@ -164,7 +195,7 @@ fun VideosScreen(
     }
 
     val folders = remember(videos) {
-        listOf("ALL") + videos.filter { !it.isPrivateVault }.map { it.folderName }.distinct() + listOf("VAULT")
+        listOf("ALL") + videos.filter { !it.isPrivateVault }.map { it.folderName }.distinct().sorted() + listOf("VAULT")
     }
 
     Column(
@@ -185,10 +216,20 @@ fun VideosScreen(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column {
                     Text("Videos", style = MaterialTheme.typography.headlineSmall, color = tokens.textPrimary)
-                    Text("${videos.count { !it.isPrivateVault }} local videos", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                    Text(
+                        text = if (isLoading) "Scanning video folders..." else "${videos.count { !it.isPrivateVault }} local videos",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary
+                    )
                 }
             }
             Row {
+                IconButton(onClick = { viewModel.refreshVideos() }) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Rescan videos", tint = tokens.textPrimary)
+                }
+                IconButton(onClick = { folderTreeLauncher.launch(null) }) {
+                    Icon(Icons.Filled.CreateNewFolder, contentDescription = "Link video folder", tint = tokens.textPrimary)
+                }
                 IconButton(onClick = {
                     photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                 }) {
@@ -196,6 +237,34 @@ fun VideosScreen(
                 }
                 IconButton(onClick = { documentPickerLauncher.launch(arrayOf("video/*")) }) {
                     Icon(Icons.Filled.FolderOpen, contentDescription = "Browse video files", tint = tokens.textPrimary)
+                }
+            }
+        }
+
+        // Linked Video Folders quick strip (zero-permission bulk folder sync)
+        if (linkedVideoFolders.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(linkedVideoFolders, key = { it.treeUri }) { lf ->
+                    Surface(
+                        color = tokens.elevatedSurface,
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Synced: ${lf.displayName}", style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
+                            IconButton(
+                                onClick = { viewModel.removeLinkedFolder(lf.treeUri) },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = "Unlink folder", modifier = Modifier.size(14.dp), tint = tokens.textSecondary)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -245,7 +314,11 @@ fun VideosScreen(
             }
         }
 
-        if (visibleVideos.isEmpty()) {
+        if (isLoading && visibleVideos.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = tokens.playAccent)
+            }
+        } else if (visibleVideos.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -256,28 +329,36 @@ fun VideosScreen(
                     Icon(Icons.Filled.VideoLibrary, contentDescription = null, tint = tokens.selectionAccent, modifier = Modifier.size(44.dp))
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = if (selectedFolder == "VAULT") "Private Vault is empty" else "No offline videos added yet",
+                        text = if (selectedFolder == "VAULT") "Private Vault is empty" else "No offline videos discovered yet",
                         style = MaterialTheme.typography.titleMedium,
                         color = tokens.textPrimary
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Select videos using Android's zero-permission Photo Picker or file browser.",
+                        text = "Link a folder (like Movies or Downloads) to auto-structure all videos automatically, or pick videos directly.",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary
                     )
                     Spacer(modifier = Modifier.height(14.dp))
-                    Button(
-                        onClick = {
-                            photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = tokens.playAccent,
-                            contentColor = tokens.onPlayAccent
-                        ),
-                        modifier = Modifier.testTag("videos_pick_button")
-                    ) {
-                        Text("Add Videos")
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { folderTreeLauncher.launch(null) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tokens.playAccent,
+                                contentColor = tokens.onPlayAccent
+                            ),
+                            modifier = Modifier.testTag("videos_link_folder_button")
+                        ) {
+                            Text("Link Video Folder")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                            },
+                            modifier = Modifier.testTag("videos_pick_button")
+                        ) {
+                            Text("Pick Videos")
+                        }
                     }
                 }
             }

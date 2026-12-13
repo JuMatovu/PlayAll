@@ -104,10 +104,15 @@ interface FootballDao {
         highlights: List<MatchHighlightEntity>
     ) {
         if (competitions.isNotEmpty()) insertCompetitions(competitions)
-        clearMatchStreams()
-        clearMatches()
-        if (matches.isNotEmpty()) matches.chunked(300).forEach { insertMatches(it) }
-        if (streams.isNotEmpty()) streams.chunked(300).forEach { insertMatchStreams(it) }
+        if (matches.isNotEmpty()) {
+            clearMatchStreams()
+            clearMatches()
+            matches.chunked(300).forEach { insertMatches(it) }
+            if (streams.isNotEmpty()) streams.chunked(300).forEach { insertMatchStreams(it) }
+        } else if (streams.isNotEmpty()) {
+            clearMatchStreams()
+            streams.chunked(300).forEach { insertMatchStreams(it) }
+        }
         if (highlights.isNotEmpty()) {
             clearHighlights()
             insertHighlights(highlights)

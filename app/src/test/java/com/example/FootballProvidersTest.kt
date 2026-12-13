@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.football.OpenPublicFootballFixtureProvider
+import com.example.data.football.buildUtcDateWindowParam
+import com.example.data.football.parseIso8601Utc
 import com.example.data.iptv.M3uParser
 import com.example.data.local.CategoryEntity
 import com.example.data.local.ChannelCategoryCrossRef
@@ -274,5 +276,100 @@ class FootballProvidersTest {
         dao.removeReminder("m1")
         assertTrue(dao.observeFavoriteTeams().first().isEmpty())
         assertTrue(dao.observeReminders().first().isEmpty())
+    }
+
+    @Test
+    fun `iso8601 utc parser handles Z, offset, minute-only, and fractional timestamps reliably`() {
+        val zSecs = parseIso8601Utc("2026-12-12T17:30:00Z")
+        val zMins = parseIso8601Utc("2026-12-12T17:30Z")
+        val offset = parseIso8601Utc("2026-12-12T17:30:00+00:00")
+        val micros = parseIso8601Utc("2026-12-12T17:30:00.123456+00:00")
+
+        assertTrue(zSecs > 0L)
+        assertEquals(zSecs, zMins)
+        assertEquals(zSecs, offset)
+        assertEquals(zSecs + 123L, micros)
+
+        val window = buildUtcDateWindowParam(zSecs)
+        assertTrue("Expected YYYYMMDD-YYYYMMDD format, got $window", Regex("\\d{8}-\\d{8}").matches(window))
+    }
+
+    @Test
+    fun `sports_m3u namespace survives index_m3u builtin catalog refresh`() = runBlocking {
+        val liveDao = db.liveTvDao()
+        val sportsParsed = M3uParser.parse(
+            """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="SportsTV.int" tvg-country="GB" group-title="Sports",Premier Sports
+            https://sports.example.com/live.m3u8
+            """.trimIndent(),
+            sourceNamespace = "sports_m3u"
+        )
+        val refs = sportsParsed.channels.map { ChannelCategoryCrossRef(it.channelKey, "sports") }
+        liveDao.mergeSportsCatalog(
+            namespace = "sports_m3u",
+            channels = sportsParsed.channels.map { it.copy(primaryGroup = "Sports", sourceNamespace = "sports_m3u") },
+            streams = sportsParsed.streams.map { it.copy(sourceNamespace = "sports_m3u") },
+            categories = listOf(CategoryEntity("sports", "Sports")),
+            crossRefs = refs
+        )
+
+        // Simulate subsequent index.m3u ("builtin") catalog sync
+        val builtinParsed = M3uParser.parse(
+            """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="News.ug" tvg-country="UG" group-title="News",UBC TV
+            https://news.example.ug/ubc.m3u8
+            """.trimIndent(),
+            sourceNamespace = "builtin"
+        )
+        liveDao.replaceNamespaceCatalog(
+            namespace = "builtin",
+            channels = builtinParsed.channels,
+            streams = builtinParsed.streams,
+            categories = builtinParsed.categories,
+            crossRefs = builtinParsed.crossRefs
+        )
+
+        val sportsList = liveDao.observeFilteredChannels("ALL", "sports", "", "UG").first()
+        assertEquals(1, sportsList.size)
+        assertEquals("Premier Sports", sportsList.first().channel.name)
+    }
+
+    @Test
+    fun `empty remote fixture snapshot preserves previously cached matches`() = runBlocking {
+        val dao = db.footballDao()
+        val match = FootballMatchEntity(
+            matchId = "espn_777",
+            competitionCode = "eng.1",
+            competitionName = "Premier League",
+            homeTeamId = "team_1",
+            homeTeamName = "Arsenal",
+            awayTeamId = "team_2",
+            awayTeamName = "Chelsea",
+            kickoffEpochMs = 1_800_000_000_000L,
+            status = "SCHEDULED",
+            matchMinute = null,
+            homeScore = null,
+            awayScore = null,
+            updatedAt = 100L
+        )
+        dao.replaceFixturesSnapshot(
+            competitions = listOf(FootballCompetitionEntity("eng.1", "Premier League")),
+            matches = listOf(match),
+            streams = emptyList(),
+            highlights = emptyList()
+        )
+        // Remote fetch returns empty match list
+        dao.replaceFixturesSnapshot(
+            competitions = OpenPublicFootballFixtureProvider.defaultEntities(),
+            matches = emptyList(),
+            streams = emptyList(),
+            highlights = emptyList()
+        )
+        val cached = dao.observeMatches("eng.1").first()
+        assertEquals(1, cached.size)
+        assertEquals("espn_777", cached.first().match.matchId)
+        assertTrue(dao.observeCompetitions().first().size >= 8)
     }
 }

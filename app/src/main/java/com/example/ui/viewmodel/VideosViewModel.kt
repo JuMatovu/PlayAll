@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.PersistedMediaFolderEntity
 import com.example.data.local.VideoProgressEntity
 import com.example.data.media.LocalMediaRepository
 import com.example.data.media.VideoMediaItem
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -22,6 +24,10 @@ class VideosViewModel(
 
     val videos: StateFlow<List<VideoMediaItem>> = localMediaRepository.videoItems
     val isLoading: StateFlow<Boolean> = localMediaRepository.isScanningVideos
+
+    val linkedVideoFolders: StateFlow<List<PersistedMediaFolderEntity>> = localMediaRepository.observePersistedFolders()
+        .map { list -> list.filter { it.mediaKind == "VIDEO" || it.mediaKind == "ALL" } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val continueWatching: StateFlow<List<VideoProgressEntity>> = localMediaRepository.observeContinueWatching()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -37,13 +43,25 @@ class VideosViewModel(
 
     init {
         viewModelScope.launch {
-            localMediaRepository.loadSavedVideos()
+            localMediaRepository.scanVideoLibrary()
         }
     }
 
     fun refreshVideos() {
         viewModelScope.launch {
-            localMediaRepository.loadSavedVideos()
+            localMediaRepository.scanVideoLibrary()
+        }
+    }
+
+    fun linkVideoFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            localMediaRepository.linkMediaFolder(treeUri, "VIDEO")
+        }
+    }
+
+    fun removeLinkedFolder(treeUri: String) {
+        viewModelScope.launch {
+            localMediaRepository.removeLinkedFolder(treeUri)
         }
     }
 

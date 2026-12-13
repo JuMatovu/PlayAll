@@ -3,6 +3,7 @@ package com.example.ui.livetv
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -152,6 +153,7 @@ fun FootballHubScreen(
 
     // Fullscreen player when playing a match stream or sports channel inside Football Hub
     if (isFullscreen && activeFootballChannel != null) {
+        BackHandler { onSetFullscreen(false) }
         LiveTvPlayerSection(
             channel = activeFootballChannel!!,
             playbackState = playbackState,
@@ -413,13 +415,25 @@ fun FootballHubScreen(
                                 FootballSectionTab.LIVE -> "No live matches right now" to "Switch to Today or Upcoming to browse scheduled kickoffs and set reminders."
                                 FootballSectionTab.MY_TEAMS -> "No favorite team fixtures" to "Tap the star icon on any team badge in a match card to follow your teams."
                                 FootballSectionTab.UPCOMING -> "No upcoming fixtures cached" to "Tap Refresh when online to sync the latest schedule."
-                                else -> "No matches found for today" to "Try selecting All Leagues or refreshing when connected."
+                                else -> "No matches found for today" to "Try selecting All Leagues, browsing Upcoming fixtures, or refreshing when connected."
+                            }
+                            val secondaryLabel = when {
+                                selectedCompetition != "ALL" -> "All Leagues"
+                                selectedTab == FootballSectionTab.LIVE || selectedTab == FootballSectionTab.TODAY -> "Browse Upcoming"
+                                else -> null
+                            }
+                            val onSecondary: (() -> Unit)? = when {
+                                selectedCompetition != "ALL" -> { { viewModel.selectCompetition("ALL") } }
+                                selectedTab == FootballSectionTab.LIVE || selectedTab == FootballSectionTab.TODAY -> { { viewModel.selectTab(FootballSectionTab.UPCOMING) } }
+                                else -> null
                             }
                             EmptyStateCard(
                                 title = title,
                                 subtitle = subtitle,
                                 actionLabel = "Refresh",
-                                onAction = { viewModel.refreshAll() }
+                                onAction = { viewModel.refreshAll() },
+                                secondaryActionLabel = secondaryLabel,
+                                onSecondaryAction = onSecondary
                             )
                         }
                     } else {
@@ -653,7 +667,9 @@ private fun EmptyStateCard(
     title: String,
     subtitle: String,
     actionLabel: String,
-    onAction: () -> Unit
+    onAction: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
     val tokens = LocalPlayAllTokens.current
     PlayAllCard(modifier = Modifier.fillMaxWidth()) {
@@ -669,11 +685,18 @@ private fun EmptyStateCard(
             Spacer(modifier = Modifier.height(4.dp))
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary, textAlign = TextAlign.Center)
             Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = onAction,
-                colors = ButtonDefaults.buttonColors(containerColor = tokens.playAccent, contentColor = tokens.onPlayAccent)
-            ) {
-                Text(actionLabel)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onAction,
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.playAccent, contentColor = tokens.onPlayAccent)
+                ) {
+                    Text(actionLabel)
+                }
+                if (secondaryActionLabel != null && onSecondaryAction != null) {
+                    OutlinedButton(onClick = onSecondaryAction) {
+                        Text(secondaryActionLabel)
+                    }
+                }
             }
         }
     }

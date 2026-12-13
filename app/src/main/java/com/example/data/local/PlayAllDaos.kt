@@ -162,11 +162,17 @@ interface LiveTvDao {
 
     @Transaction
     suspend fun mergeSportsCatalog(
+        namespace: String = "sports_m3u",
         channels: List<ChannelEntity>,
         streams: List<StreamSourceEntity>,
         categories: List<CategoryEntity>,
         crossRefs: List<ChannelCategoryCrossRef>
     ) {
+        if (channels.isNotEmpty()) {
+            deleteCrossRefsByNamespace(namespace)
+            deleteStreamsByNamespace(namespace)
+            deleteChannelsByNamespace(namespace)
+        }
         if (categories.isNotEmpty()) insertCategories(categories)
         channels.chunked(500).forEach { insertChannels(it) }
         streams.chunked(500).forEach { insertStreams(it) }

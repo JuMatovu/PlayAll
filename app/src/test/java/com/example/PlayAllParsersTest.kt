@@ -2,6 +2,8 @@ package com.example
 
 import com.example.data.iptv.M3uParser
 import com.example.data.media.LrcParser
+import com.example.data.media.isMatchingMediaFile
+import com.example.data.media.resolveFolderFromPath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -100,5 +102,20 @@ class PlayAllParsersTest {
         assertFalse(parsed.isTimed)
         assertEquals(2, parsed.lines.size)
         assertEquals(null, parsed.lines.first().timeMs)
+    }
+
+    @Test
+    fun `media folder extractor and extension filter structure device files accurately`() {
+        assertEquals("Downloads", resolveFolderFromPath("Download/Downloads/", isRelativePath = true, fallback = "Device Audio"))
+        assertEquals("Movies", resolveFolderFromPath("/storage/emulated/0/Movies/trailer.mp4", isRelativePath = false, fallback = "Device Videos"))
+        assertEquals("Device Audio", resolveFolderFromPath("", isRelativePath = true, fallback = "Device Audio"))
+
+        assertTrue(isMatchingMediaFile("application/octet-stream", "track01.mp3", isVideo = false))
+        assertTrue(isMatchingMediaFile("audio/flac", "lossless.bin", isVideo = false))
+        assertFalse(isMatchingMediaFile("image/jpeg", "cover.jpg", isVideo = false))
+
+        assertTrue(isMatchingMediaFile("", "holiday_clip.mkv", isVideo = true))
+        assertTrue(isMatchingMediaFile("video/mp4", "clip", isVideo = true))
+        assertFalse(isMatchingMediaFile("audio/mpeg", "song.mp3", isVideo = true))
     }
 }

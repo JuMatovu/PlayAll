@@ -126,6 +126,18 @@ fun LiveTvScreen(
         viewModel.ensureDirectoryLoadedOnVisit()
     }
 
+    LaunchedEffect(activeFootballChannel) {
+        if (activeFootballChannel != null) {
+            viewModel.closeInlinePlayer()
+        }
+    }
+
+    LaunchedEffect(activeInlineChannel) {
+        if (activeInlineChannel != null) {
+            footballViewModel.closeFootballPlayer()
+        }
+    }
+
     // Metered mobile data confirmation dialog
     playbackState.pendingMeteredChannel?.let { pending ->
         AlertDialog(
@@ -353,367 +365,368 @@ fun LiveTvScreen(
                 playbackController = playbackController,
                 playbackState = playbackState,
                 favoriteChannelKeys = favoriteKeys,
-                onToggleFavoriteChannel = { viewModel.toggleFavorite(it) },
+                onToggleFavoriteChannel = {
+                    viewModel.toggleFavorite(it)
+                },
                 isFullscreen = false,
                 onSetFullscreen = onSetFullscreen,
                 onEnterPip = onEnterPip,
                 bottomContentPadding = bottomContentPadding
             )
-            return
-        }
-
-        // Inline 16:9 Live Player (above channel list)
-        if (activeInlineChannel != null) {
-            LiveTvPlayerSection(
-                channel = activeInlineChannel!!,
-                playbackState = playbackState,
-                player = playbackController.getPlayerForView(),
-                filteredChannels = channels,
-                nowAndNextPrograms = nowAndNextPrograms,
-                isFullscreen = false,
-                onToggleFullscreen = onSetFullscreen,
-                onClose = {
-                    playbackController.stopPlayback()
-                    viewModel.closeInlinePlayer()
-                },
-                onRetry = { playbackController.playLiveChannel(activeInlineChannel!!, bypassMeteredPrompt = true) },
-                onTryAnotherStation = {
-                    val next = channels.firstOrNull { it.channel.channelKey != activeInlineChannel!!.channel.channelKey }
-                    if (next != null) {
+        } else {
+            // Inline 16:9 Live Player (above channel list)
+            if (activeInlineChannel != null) {
+                LiveTvPlayerSection(
+                    channel = activeInlineChannel!!,
+                    playbackState = playbackState,
+                    player = playbackController.getPlayerForView(),
+                    filteredChannels = channels,
+                    nowAndNextPrograms = nowAndNextPrograms,
+                    isFullscreen = false,
+                    onToggleFullscreen = onSetFullscreen,
+                    onClose = {
+                        playbackController.stopPlayback()
+                        viewModel.closeInlinePlayer()
+                    },
+                    onRetry = { playbackController.playLiveChannel(activeInlineChannel!!, bypassMeteredPrompt = true) },
+                    onTryAnotherStation = {
+                        val next = channels.firstOrNull { it.channel.channelKey != activeInlineChannel!!.channel.channelKey }
+                        if (next != null) {
+                            viewModel.openChannelPlayer(next)
+                            playbackController.playLiveChannel(next)
+                        }
+                    },
+                    onSelectChannel = { next ->
                         viewModel.openChannelPlayer(next)
                         playbackController.playLiveChannel(next)
-                    }
-                },
-                onSelectChannel = { next ->
-                    viewModel.openChannelPlayer(next)
-                    playbackController.playLiveChannel(next)
-                },
-                onGoLive = { playbackController.goLive() },
-                onToggleDataSaver = { playbackController.setDataSaverCap(it) },
-                onSelectTrack = { playbackController.selectTrack(it) },
-                onResetVideoQualityAuto = { playbackController.clearVideoQualityOverride() },
-                onEnterPip = onEnterPip,
-                onSelectLiveSource = { playbackController.switchLiveSource(it) }
-            )
-        }
+                    },
+                    onGoLive = { playbackController.goLive() },
+                    onToggleDataSaver = { playbackController.setDataSaverCap(it) },
+                    onSelectTrack = { playbackController.selectTrack(it) },
+                    onResetVideoQualityAuto = { playbackController.clearVideoQualityOverride() },
+                    onEnterPip = onEnterPip,
+                    onSelectLiveSource = { playbackController.switchLiveSource(it) }
+                )
+            }
 
-        // Visible Search + Country Picker + Favorites shortcut
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { viewModel.updateSearchQuery(it) },
-                placeholder = { Text("Search stations...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.updateSearchQuery("") }) {
-                            Icon(Icons.Filled.Clear, contentDescription = "Clear search")
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+            // Visible Search + Country Picker + Favorites shortcut
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("livetv_search_input")
-            )
-
-            Box {
-                val countryLabel = if (selectedCountry == "ALL") "All" else selectedCountry
-                Surface(
-                    onClick = { showCountryMenu = true },
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { viewModel.updateSearchQuery(it) },
+                    placeholder = { Text("Search stations...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                                Icon(Icons.Filled.Clear, contentDescription = "Clear search")
+                            }
+                        }
+                    },
+                    singleLine = true,
                     shape = RoundedCornerShape(14.dp),
-                    color = tokens.elevatedSurface,
-                    border = BorderStroke(1.dp, tokens.glassHighlightBorder.copy(alpha = 0.5f)),
                     modifier = Modifier
-                        .height(54.dp)
-                        .testTag("livetv_country_picker")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Filled.Public, contentDescription = "Country filter", tint = tokens.selectionAccent, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(countryLabel, style = MaterialTheme.typography.labelLarge, color = tokens.textPrimary)
-                    }
-                }
+                        .weight(1f)
+                        .testTag("livetv_search_input")
+                )
 
-                DropdownMenu(
-                    expanded = showCountryMenu,
-                    onDismissRequest = { showCountryMenu = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("From Uganda (UG)") },
-                        onClick = {
-                            viewModel.selectCountry("UG")
-                            showCountryMenu = false
+                Box {
+                    val countryLabel = if (selectedCountry == "ALL") "All" else selectedCountry
+                    Surface(
+                        onClick = { showCountryMenu = true },
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.elevatedSurface,
+                        border = BorderStroke(1.dp, tokens.glassHighlightBorder.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .height(54.dp)
+                            .testTag("livetv_country_picker")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Filled.Public, contentDescription = "Country filter", tint = tokens.selectionAccent, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(countryLabel, style = MaterialTheme.typography.labelLarge, color = tokens.textPrimary)
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("All countries") },
-                        onClick = {
-                            viewModel.selectCountry("ALL")
-                            showCountryMenu = false
-                        }
-                    )
-                    countries.filter { it.countryCode != "UG" }.forEach { opt ->
+                    }
+
+                    DropdownMenu(
+                        expanded = showCountryMenu,
+                        onDismissRequest = { showCountryMenu = false }
+                    ) {
                         DropdownMenuItem(
-                            text = { Text("${opt.countryName} (${opt.channelCount})") },
+                            text = { Text("From Uganda (UG)") },
                             onClick = {
-                                viewModel.selectCountry(opt.countryCode)
+                                viewModel.selectCountry("UG")
                                 showCountryMenu = false
                             }
                         )
+                        DropdownMenuItem(
+                            text = { Text("All countries") },
+                            onClick = {
+                                viewModel.selectCountry("ALL")
+                                showCountryMenu = false
+                            }
+                        )
+                        countries.filter { it.countryCode != "UG" }.forEach { opt ->
+                            DropdownMenuItem(
+                                text = { Text("${opt.countryName} (${opt.channelCount})") },
+                                onClick = {
+                                    viewModel.selectCountry(opt.countryCode)
+                                    showCountryMenu = false
+                                }
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // Category Filter Chips (All, Favorites, 9 official categories, Other)
-        val filterChips = remember {
-            listOf("ALL" to "All", "FAVORITES" to "Favorites") + OfficialCategories.ordered + ("other" to "Other")
-        }
+            // Category Filter Chips (All, Favorites, 9 official categories, Other)
+            val filterChips = remember {
+                listOf("ALL" to "All", "FAVORITES" to "Favorites") + OfficialCategories.ordered + ("other" to "Other")
+            }
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(filterChips, key = { it.first }) { (id, label) ->
-                val isSelected = selectedCategory == id
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { viewModel.selectCategory(id) },
-                    label = { Text(label) },
-                    leadingIcon = if (id == "FAVORITES") {
-                        {
-                            Icon(
-                                imageVector = Icons.Filled.Star,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = if (isSelected) tokens.onSelectionAccent else tokens.playAccent
-                            )
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filterChips, key = { it.first }) { (id, label) ->
+                    val isSelected = selectedCategory == id
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { viewModel.selectCategory(id) },
+                        label = { Text(label) },
+                        leadingIcon = if (id == "FAVORITES") {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Star,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = if (isSelected) tokens.onSelectionAccent else tokens.playAccent
+                                )
+                            }
+                        } else null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = tokens.selectionAccent,
+                            selectedLabelColor = tokens.onSelectionAccent,
+                            containerColor = tokens.cardSurface,
+                            labelColor = tokens.textPrimary
+                        ),
+                        modifier = Modifier.testTag("livetv_cat_$id")
+                    )
+                }
+            }
+
+            // Sync error / status banner (non-blocking; cached stations remain usable)
+            if (!syncMessage.isNullOrBlank()) {
+                Surface(
+                    color = tokens.elevatedSurface,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = syncMessage!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { viewModel.clearSyncMessage() }) {
+                            Text("Dismiss", color = tokens.playAccent)
                         }
-                    } else null,
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = tokens.selectionAccent,
-                        selectedLabelColor = tokens.onSelectionAccent,
-                        containerColor = tokens.cardSurface,
-                        labelColor = tokens.textPrimary
-                    ),
-                    modifier = Modifier.testTag("livetv_cat_$id")
+                    }
+                }
+            }
+
+            // Kids Genre Disclaimer when Kids filter is active
+            if (selectedCategory == "kids") {
+                Text(
+                    text = stringResource(R.string.kids_genre_disclaimer),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.textSecondary,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
                 )
             }
-        }
 
-        // Sync error / status banner (non-blocking; cached stations remain usable)
-        if (!syncMessage.isNullOrBlank()) {
-            Surface(
-                color = tokens.elevatedSurface,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = syncMessage!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { viewModel.clearSyncMessage() }) {
-                        Text("Dismiss", color = tokens.playAccent)
-                    }
+            // Responsive Grid / Compact List
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val cols = when {
+                    compactListMode -> 1
+                    maxWidth >= 840.dp -> 4
+                    maxWidth >= 600.dp -> 3
+                    else -> 2
                 }
-            }
-        }
 
-        // Kids Genre Disclaimer when Kids filter is active
-        if (selectedCategory == "kids") {
-            Text(
-                text = stringResource(R.string.kids_genre_disclaimer),
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.textSecondary,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
-            )
-        }
-
-        // Responsive Grid / Compact List
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val cols = when {
-                compactListMode -> 1
-                maxWidth >= 840.dp -> 4
-                maxWidth >= 600.dp -> 3
-                else -> 2
-            }
-
-            if (isRefreshing && totalCount == 0) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = tokens.playAccent)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text("Loading Live TV directory...", style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary)
-                        Text("Fetching public iptv-org stations", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
-                    }
-                }
-            } else if (channels.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (selectedCategory == "FAVORITES" && favoritesList.isNotEmpty()) {
-                            Text(
-                                text = "Favorite stations stored (${favoritesList.size}), none match active country/search.",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            favoritesList.take(5).forEach { fav ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("${fav.channelNameSnapshot} (${fav.countrySnapshot})", color = tokens.textSecondary)
-                                    TextButton(onClick = { viewModel.removeFavorite(fav.channelKey) }) {
-                                        Text("Remove", color = tokens.liveBadge)
-                                    }
-                                }
-                            }
-                        } else {
-                            Text(
-                                text = if (totalCount == 0) {
-                                    "No cached channels available offline yet."
-                                } else {
-                                    "No stations match these filters."
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = if (totalCount == 0) {
-                                    "Connect to the internet and tap Retry to load stations."
-                                } else {
-                                    "Try clearing your country, genre, or search filters."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.textSecondary
-                            )
+                if (isRefreshing && totalCount == 0) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = tokens.playAccent)
                             Spacer(modifier = Modifier.height(12.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                if (totalCount > 0) {
-                                    Button(
-                                        onClick = { viewModel.clearFilters() },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = tokens.selectionAccent,
-                                            contentColor = tokens.onSelectionAccent
-                                        ),
-                                        modifier = Modifier.testTag("livetv_clear_filters")
+                            Text("Loading Live TV directory...", style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary)
+                            Text("Fetching public iptv-org stations", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                        }
+                    }
+                } else if (channels.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            if (selectedCategory == "FAVORITES" && favoritesList.isNotEmpty()) {
+                                Text(
+                                    text = "Favorite stations stored (${favoritesList.size}), none match active country/search.",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = tokens.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                favoritesList.take(5).forEach { fav ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text("Clear filters")
+                                        Text("${fav.channelNameSnapshot} (${fav.countrySnapshot})", color = tokens.textSecondary)
+                                        TextButton(onClick = { viewModel.removeFavorite(fav.channelKey) }) {
+                                            Text("Remove", color = tokens.liveBadge)
+                                        }
                                     }
                                 }
-                                OutlinedButton(onClick = { viewModel.refreshDirectory(force = true) }) {
-                                    Text("Retry")
+                            } else {
+                                Text(
+                                    text = if (totalCount == 0) {
+                                        "No cached channels available offline yet."
+                                    } else {
+                                        "No stations match these filters."
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = tokens.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = if (totalCount == 0) {
+                                        "Connect to the internet and tap Retry to load stations."
+                                    } else {
+                                        "Try clearing your country, genre, or search filters."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.textSecondary
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (totalCount > 0) {
+                                        Button(
+                                            onClick = { viewModel.clearFilters() },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = tokens.selectionAccent,
+                                                contentColor = tokens.onSelectionAccent
+                                            ),
+                                            modifier = Modifier.testTag("livetv_clear_filters")
+                                        ) {
+                                            Text("Clear filters")
+                                        }
+                                    }
+                                    OutlinedButton(onClick = { viewModel.refreshDirectory(force = true) }) {
+                                        Text("Retry")
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            } else {
-                val recentEntry = watchHistory.firstOrNull()
-                val featuredFallback = remember(channels, selectedCountry) {
-                    channels.firstOrNull { it.channel.countryCode == selectedCountry } ?: channels.firstOrNull()
-                }
+                } else {
+                    val recentEntry = watchHistory.firstOrNull()
+                    val featuredFallback = remember(channels, selectedCountry) {
+                        channels.firstOrNull { it.channel.countryCode == selectedCountry } ?: channels.firstOrNull()
+                    }
 
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(cols),
-                    state = gridState,
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = bottomContentPadding + 16.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    // Watch Again / Featured Preferred Country Strip
-                    if (activeInlineChannel == null && (recentEntry != null || featuredFallback != null)) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            WatchAgainStrip(
-                                title = if (recentEntry != null) "Watch again" else "From ${CountryNames.resolveName(selectedCountry)}",
-                                stationName = recentEntry?.channelName ?: featuredFallback!!.channel.name,
-                                countryCode = recentEntry?.countryCode ?: featuredFallback!!.channel.countryCode,
-                                logoUrl = recentEntry?.logoUrl ?: featuredFallback!!.channel.logoUrl,
-                                onWatchLive = {
-                                    if (recentEntry != null) {
-                                        viewModel.openChannelByKey(recentEntry.channelKey) { found ->
-                                            playbackController.playLiveChannel(found)
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(cols),
+                        state = gridState,
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 6.dp,
+                            bottom = bottomContentPadding + 16.dp
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        // Watch Again / Featured Preferred Country Strip
+                        if (activeInlineChannel == null && (recentEntry != null || featuredFallback != null)) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                WatchAgainStrip(
+                                    title = if (recentEntry != null) "Watch again" else "From ${CountryNames.resolveName(selectedCountry)}",
+                                    stationName = recentEntry?.channelName ?: featuredFallback!!.channel.name,
+                                    countryCode = recentEntry?.countryCode ?: featuredFallback!!.channel.countryCode,
+                                    logoUrl = recentEntry?.logoUrl ?: featuredFallback!!.channel.logoUrl,
+                                    onWatchLive = {
+                                        if (recentEntry != null) {
+                                            viewModel.openChannelByKey(recentEntry.channelKey) { found ->
+                                                playbackController.playLiveChannel(found)
+                                            }
+                                        } else if (featuredFallback != null) {
+                                            viewModel.openChannelPlayer(featuredFallback)
+                                            playbackController.playLiveChannel(featuredFallback)
                                         }
-                                    } else if (featuredFallback != null) {
-                                        viewModel.openChannelPlayer(featuredFallback)
-                                        playbackController.playLiveChannel(featuredFallback)
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
-                    }
 
-                    // Country of origin disclaimer
-                    if (selectedCountry != "ALL") {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(
-                                text = "From ${CountryNames.resolveName(selectedCountry)} • ${stringResource(R.string.country_origin_disclaimer)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.textSecondary
-                            )
+                        // Country of origin disclaimer
+                        if (selectedCountry != "ALL") {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    text = "From ${CountryNames.resolveName(selectedCountry)} • ${stringResource(R.string.country_origin_disclaimer)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.textSecondary
+                                )
+                            }
                         }
-                    }
 
-                    items(channels, key = { it.channel.channelKey }) { item ->
-                        val isFav = item.channel.channelKey in favoriteKeys
-                        val isPlayingThis = activeInlineChannel?.channel?.channelKey == item.channel.channelKey
-                        if (compactListMode) {
-                            ChannelCompactRow(
-                                item = item,
-                                isFavorite = isFav,
-                                isSelected = isPlayingThis,
-                                onPlay = {
-                                    viewModel.openChannelPlayer(item)
-                                    playbackController.playLiveChannel(item)
-                                },
-                                onToggleFavorite = { viewModel.toggleFavorite(item.channel) }
-                            )
-                        } else {
-                            ChannelGridCard(
-                                item = item,
-                                isFavorite = isFav,
-                                isSelected = isPlayingThis,
-                                onPlay = {
-                                    viewModel.openChannelPlayer(item)
-                                    playbackController.playLiveChannel(item)
-                                },
-                                onToggleFavorite = { viewModel.toggleFavorite(item.channel) }
-                            )
+                        items(channels, key = { it.channel.channelKey }) { item ->
+                            val isFav = item.channel.channelKey in favoriteKeys
+                            val isPlayingThis = activeInlineChannel?.channel?.channelKey == item.channel.channelKey
+                            if (compactListMode) {
+                                ChannelCompactRow(
+                                    item = item,
+                                    isFavorite = isFav,
+                                    isSelected = isPlayingThis,
+                                    onPlay = {
+                                        viewModel.openChannelPlayer(item)
+                                        playbackController.playLiveChannel(item)
+                                    },
+                                    onToggleFavorite = { viewModel.toggleFavorite(item.channel) }
+                                )
+                            } else {
+                                ChannelGridCard(
+                                    item = item,
+                                    isFavorite = isFav,
+                                    isSelected = isPlayingThis,
+                                    onPlay = {
+                                        viewModel.openChannelPlayer(item)
+                                        playbackController.playLiveChannel(item)
+                                    },
+                                    onToggleFavorite = { viewModel.toggleFavorite(item.channel) }
+                                )
+                            }
                         }
                     }
                 }

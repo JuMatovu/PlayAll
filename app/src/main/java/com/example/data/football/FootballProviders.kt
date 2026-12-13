@@ -12,12 +12,16 @@ import com.example.data.local.MatchStreamEntity
 import com.example.data.local.SportsChannelHealthEntity
 import com.example.data.local.StreamSourceEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
@@ -90,7 +94,7 @@ class IptvOrgSportsPlaylistClient(
                         out.toByteArray().toString(Charsets.UTF_8)
                     } ?: error("Empty sports playlist body")
 
-                    val parsed = M3uParser.parse(body, sourceNamespace = "builtin")
+                    val parsed = M3uParser.parse(body, sourceNamespace = "sports_m3u")
                     if (parsed.isHlsMediaPlaylist || parsed.isInvalidHtmlOrEmpty) {
                         error("Invalid sports M3U playlist payload")
                     }
@@ -100,8 +104,8 @@ class IptvOrgSportsPlaylistClient(
                         ChannelCategoryCrossRef(channelKey = it.channelKey, categoryId = "sports")
                     }
                     Triple(
-                        parsed.channels.map { it.copy(primaryGroup = "Sports") },
-                        parsed.streams,
+                        parsed.channels.map { it.copy(primaryGroup = "Sports", sourceNamespace = "sports_m3u") },
+                        parsed.streams.map { it.copy(sourceNamespace = "sports_m3u") },
                         (parsed.crossRefs + sportsRefs).distinct()
                     )
                 }
@@ -130,6 +134,16 @@ class OpenPublicFootballFixtureProvider(
             CompetitionDef("caf.nations", "Africa Cup of Nations", "CAF", 7),
             CompetitionDef("uga.1", "Uganda Premier League", "UG", 8)
         )
+
+        fun defaultEntities(): List<FootballCompetitionEntity> = SUPPORTED_COMPETITIONS.map {
+            FootballCompetitionEntity(
+                code = it.code,
+                name = it.name,
+                countryCode = it.countryCode,
+                isFeatured = it.sortOrder <= 4,
+                sortOrder = it.sortOrder
+            )
+        }
     }
 
     data class CompetitionDef(
@@ -141,42 +155,49 @@ class OpenPublicFootballFixtureProvider(
 
     override suspend fun fetchCompetitionsAndMatches(): Result<FixturesSnapshot> = withContext(Dispatchers.IO) {
         runCatching {
-            val competitions = SUPPORTED_COMPETITIONS.map {
-                FootballCompetitionEntity(
-                    code = it.code,
-                    name = it.name,
-                    countryCode = it.countryCode,
-                    isFeatured = it.sortOrder <= 4,
-                    sortOrder = it.sortOrder
-                )
-            }
-            val allMatches = ArrayList<FootballMatchEntity>()
+            val competitions = defaultEntities()
             val now = System.currentTimeMillis()
+            val dateRange = buildUtcDateWindowParam(now)
 
-            // Query each major competition scoreboard safely; tolerate individual league misses
-            for (comp in SUPPORTED_COMPETITIONS) {
-                runCatching {
-                    val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/${comp.code}/scoreboard"
-                    val req = Request.Builder().url(url).header("User-Agent", "PlayAll-Android/1.0").build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use
-                        val raw = resp.body?.string() ?: return@use
-                        allMatches.addAll(parseScoreboardJson(raw, comp.code, comp.name, now))
+            // Fetch all major competitions concurrently to avoid sequential socket delays
+            val fetchedBatches = coroutineScope {
+                SUPPORTED_COMPETITIONS.map { comp ->
+                    async {
+                        runCatching {
+                            val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/${comp.code}/scoreboard?dates=$dateRange"
+                            val req = Request.Builder().url(url).header("User-Agent", "PlayAll-Android/1.0").build()
+                            httpClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) emptyList()
+                                else {
+                                    val raw = resp.body?.string().orEmpty()
+                                    if (raw.isBlank()) emptyList()
+                                    else parseScoreboardJson(raw, comp.code, comp.name, now)
+                                }
+                            }
+                        }.getOrDefault(emptyList())
                     }
-                }
+                }.awaitAll()
             }
+
+            val allMatches = fetchedBatches.flatten().toMutableList()
+            var globalError: Throwable? = null
 
             if (allMatches.isEmpty()) {
-                // Also try global soccer scoreboard fallback
-                val req = Request.Builder()
-                    .url("https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard")
-                    .header("User-Agent", "PlayAll-Android/1.0")
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("Football scoreboard unavailable (HTTP ${resp.code})")
-                    val raw = resp.body?.string() ?: error("Empty scoreboard payload")
-                    allMatches.addAll(parseScoreboardJson(raw, "INT", "International Football", now))
-                }
+                runCatching {
+                    val req = Request.Builder()
+                        .url("https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=$dateRange")
+                        .header("User-Agent", "PlayAll-Android/1.0")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("Football scoreboard unavailable (HTTP ${resp.code})")
+                        val raw = resp.body?.string() ?: error("Empty scoreboard payload")
+                        allMatches.addAll(parseScoreboardJson(raw, "INT", "International Football", now))
+                    }
+                }.onFailure { globalError = it }
+            }
+
+            if (allMatches.isEmpty() && globalError != null) {
+                throw globalError!!
             }
 
             FixturesSnapshot(
@@ -288,44 +309,47 @@ class OpenPublicFootballFixtureProvider(
         val root = JSONObject(jsonText)
         val compName = root.optString("name").ifBlank { competitionCode }
         val children = root.optJSONArray("children") ?: return emptyList()
-        val firstGroup = children.optJSONObject(0) ?: return emptyList()
-        val entries = firstGroup.optJSONObject("standings")?.optJSONArray("entries") ?: return emptyList()
-
         val rows = ArrayList<LeagueStandingEntity>()
-        for (i in 0 until entries.length()) {
-            val entry = entries.optJSONObject(i) ?: continue
-            val team = entry.optJSONObject("team") ?: continue
-            val teamId = "team_${team.optString("id")}"
-            val teamName = team.optString("displayName").ifBlank { team.optString("name") }
-            val badge = team.optJSONArray("logos")?.optJSONObject(0)?.optString("href")
-                ?.takeIf { it.startsWith("https://") }
 
-            val stats = entry.optJSONArray("stats") ?: JSONArray()
-            val statMap = HashMap<String, Int>()
-            for (s in 0 until stats.length()) {
-                val st = stats.optJSONObject(s) ?: continue
-                statMap[st.optString("name")] = st.optDouble("value", 0.0).toInt()
-            }
-            val pos = statMap["rank"] ?: (i + 1)
-            rows.add(
-                LeagueStandingEntity(
-                    standingId = "${competitionCode}_$teamId",
-                    competitionCode = competitionCode,
-                    competitionName = compName,
-                    position = pos,
-                    teamId = teamId,
-                    teamName = teamName,
-                    teamBadge = badge,
-                    played = statMap["gamesPlayed"] ?: 0,
-                    won = statMap["wins"] ?: 0,
-                    drawn = statMap["ties"] ?: 0,
-                    lost = statMap["losses"] ?: 0,
-                    goalDiff = statMap["pointDifferential"] ?: 0,
-                    points = statMap["points"] ?: 0
+        for (g in 0 until children.length()) {
+            val group = children.optJSONObject(g) ?: continue
+            val groupLabel = group.optString("abbreviation").ifBlank { group.optString("name") }
+            val entries = group.optJSONObject("standings")?.optJSONArray("entries") ?: continue
+            for (i in 0 until entries.length()) {
+                val entry = entries.optJSONObject(i) ?: continue
+                val team = entry.optJSONObject("team") ?: continue
+                val teamId = "team_${team.optString("id")}"
+                val teamName = team.optString("displayName").ifBlank { team.optString("name") }
+                val badge = team.optJSONArray("logos")?.optJSONObject(0)?.optString("href")
+                    ?.takeIf { it.startsWith("https://") }
+
+                val stats = entry.optJSONArray("stats") ?: JSONArray()
+                val statMap = HashMap<String, Int>()
+                for (s in 0 until stats.length()) {
+                    val st = stats.optJSONObject(s) ?: continue
+                    statMap[st.optString("name")] = st.optDouble("value", 0.0).toInt()
+                }
+                val pos = statMap["rank"] ?: (i + 1)
+                rows.add(
+                    LeagueStandingEntity(
+                        standingId = "${competitionCode}_${g}_$teamId",
+                        competitionCode = competitionCode,
+                        competitionName = if (children.length() > 1 && groupLabel.isNotBlank()) "$compName ($groupLabel)" else compName,
+                        position = pos,
+                        teamId = teamId,
+                        teamName = teamName,
+                        teamBadge = badge,
+                        played = statMap["gamesPlayed"] ?: 0,
+                        won = statMap["wins"] ?: 0,
+                        drawn = statMap["ties"] ?: 0,
+                        lost = statMap["losses"] ?: 0,
+                        goalDiff = statMap["pointDifferential"] ?: 0,
+                        points = statMap["points"] ?: 0
+                    )
                 )
-            )
+            }
         }
-        return rows.sortedBy { it.position }
+        return rows.sortedWith(compareBy<LeagueStandingEntity> { it.position }.thenByDescending { it.points })
     }
 }
 
@@ -503,24 +527,48 @@ class SupabaseFootballBackendProvider(
 }
 
 fun defaultFootballHttpClient(): OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(12, TimeUnit.SECONDS)
-    .readTimeout(20, TimeUnit.SECONDS)
+    .connectTimeout(8, TimeUnit.SECONDS)
+    .readTimeout(12, TimeUnit.SECONDS)
     .followRedirects(true)
     .build()
 
+fun buildUtcDateWindowParam(nowMs: Long): String {
+    val fmt = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+    cal.timeInMillis = nowMs
+    cal.add(Calendar.DAY_OF_MONTH, -1)
+    val start = fmt.format(cal.time)
+    cal.timeInMillis = nowMs
+    cal.add(Calendar.DAY_OF_MONTH, 5)
+    val end = fmt.format(cal.time)
+    return "$start-$end"
+}
+
 fun parseIso8601Utc(raw: String?): Long {
     if (raw.isNullOrBlank()) return 0L
-    val normalized = raw.trim()
+    var normalized = raw.trim()
+    // Strip sub-millisecond precision if present (e.g. .123456Z -> .123Z)
+    normalized = normalized.replace(Regex("\\.(\\d{3})\\d+"), ".$1")
+    // Convert trailing Z to +0000 and +/-HH:MM to +/-HHMM for Android API 24+ compatibility without 'X'
+    if (normalized.endsWith("Z")) {
+        normalized = normalized.dropLast(1) + "+0000"
+    } else {
+        normalized = normalized.replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+    }
+
     val patterns = listOf(
-        "yyyy-MM-dd'T'HH:mm:ss'Z'",
-        "yyyy-MM-dd'T'HH:mm'Z'",
-        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-        "yyyy-MM-dd'T'HH:mm:ssXXX"
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd'T'HH:mmZ",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm"
     )
     for (p in patterns) {
         runCatching {
             val sdf = SimpleDateFormat(p, Locale.US)
-            if (p.endsWith("'Z'")) sdf.timeZone = TimeZone.getTimeZone("UTC")
+            sdf.timeZone = TimeZone.getTimeZone("UTC")
             val parsed = sdf.parse(normalized)?.time
             if (parsed != null) return parsed
         }

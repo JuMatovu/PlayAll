@@ -15,6 +15,8 @@ import com.example.data.local.MatchReminderEntity
 import com.example.data.local.MatchWithBroadcasts
 import com.example.data.local.SportsChannelHealthEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.sync.Mutex
@@ -70,15 +72,26 @@ class FootballRepository(
 
     suspend fun refreshAllFootballAndSports(): FootballSyncResult = syncMutex.withLock {
         withContext(Dispatchers.IO) {
+            // Ensure league filter chips & standings leagues exist immediately offline or during sync
+            footballDao.insertCompetitions(OpenPublicFootballFixtureProvider.defaultEntities())
+
             val errors = ArrayList<String>()
             var matchCount = 0
             var sportsCount = 0
 
+            val (sportsRes, fixturesRes, broadcastRes) = coroutineScope {
+                val sportsDeferred = async { sportsPlaylistClient.fetchSportsChannels() }
+                val fixturesDeferred = async { fixtureProvider.fetchCompetitionsAndMatches() }
+                val broadcastDeferred = async { broadcastProvider.fetchAuthorizedBroadcasts() }
+                Triple(sportsDeferred.await(), fixturesDeferred.await(), broadcastDeferred.await())
+            }
+
             // 1. Official iptv-org sports playlist (https://iptv-org.github.io/iptv/categories/sports.m3u)
-            sportsPlaylistClient.fetchSportsChannels()
+            sportsRes
                 .onSuccess { (channels, streams, refs) ->
                     sportsCount = channels.size
                     liveTvDao.mergeSportsCatalog(
+                        namespace = "sports_m3u",
                         channels = channels,
                         streams = streams,
                         categories = listOf(CategoryEntity("sports", "Sports")),
@@ -89,15 +102,13 @@ class FootballRepository(
                     errors.add("Sports channel directory unavailable (${it.message ?: "offline"})")
                 }
 
-            // 2. Fixture provider (separated strictly from streaming providers)
-            val fixturesRes = fixtureProvider.fetchCompetitionsAndMatches()
-            val broadcastRes = broadcastProvider.fetchAuthorizedBroadcasts()
-
+            // 2. Broadcast provider (remote sports channels, authorized streams, highlights, health)
             val bundle = broadcastRes.getOrNull()
             if (bundle != null) {
                 if (bundle.remoteSportsChannels.isNotEmpty()) {
                     val refs = bundle.remoteSportsChannels.map { ChannelCategoryCrossRef(it.channelKey, "sports") }
                     liveTvDao.mergeSportsCatalog(
+                        namespace = "supabase_sports",
                         channels = bundle.remoteSportsChannels,
                         streams = bundle.remoteSportsStreams,
                         categories = listOf(CategoryEntity("sports", "Sports")),
@@ -114,6 +125,7 @@ class FootballRepository(
                 }
             }
 
+            // 3. Fixtures snapshot (strictly separated from streaming sources)
             fixturesRes
                 .onSuccess { snapshot ->
                     matchCount = snapshot.matches.size

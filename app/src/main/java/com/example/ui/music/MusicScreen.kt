@@ -2,6 +2,7 @@ package com.example.ui.music
 
 import android.Manifest
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,17 +24,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,9 +54,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +70,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.media.AudioTrackItem
 import com.example.data.media.MusicSortOrder
@@ -81,10 +92,14 @@ fun MusicScreen(
     bottomContentPadding: Dp
 ) {
     val tokens = LocalPlayAllTokens.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val selectedSubTab by viewModel.selectedSubTab.collectAsStateWithLifecycle()
+    val selectedCollectionKey by viewModel.selectedCollectionKey.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
     val hasPermission by viewModel.hasPermission.collectAsStateWithLifecycle()
+    val hasPromptedAudioPermission by viewModel.hasPromptedAudioPermission.collectAsStateWithLifecycle()
+    val linkedAudioFolders by viewModel.linkedAudioFolders.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
     val tracks by viewModel.filteredTracks.collectAsStateWithLifecycle()
     val allTracksRaw by viewModel.allTracksRaw.collectAsStateWithLifecycle()
@@ -110,15 +125,44 @@ fun MusicScreen(
         viewModel.refreshPermissionAndScan()
     }
 
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.linkAudioFolder(treeUri)
+        }
+    }
+
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         viewModel.importPickedAudio(uris)
     }
 
-    // Scan automatically if permission was already granted; never triggers prompt on app launch!
+    // Automatically scan accessible library on visit & resume; ask scoped audio permission once on first Music visit
     LaunchedEffect(Unit) {
         viewModel.refreshPermissionAndScan()
+    }
+
+    LaunchedEffect(hasPermission, hasPromptedAudioPermission) {
+        if (!hasPermission && hasPromptedAudioPermission == false) {
+            viewModel.markAudioPermissionPrompted()
+            permissionLauncher.launch(audioPermission)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissionAndScan()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = selectedCollectionKey != null) {
+        viewModel.closeCollection()
     }
 
     Column(
@@ -140,7 +184,7 @@ fun MusicScreen(
                 Column {
                     Text("Music", style = MaterialTheme.typography.headlineSmall, color = tokens.textPrimary)
                     Text(
-                        text = "${allTracksRaw.size} offline tracks",
+                        text = if (isScanning) "Scanning audio folders..." else "${allTracksRaw.size} offline tracks",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary
                     )
@@ -148,6 +192,12 @@ fun MusicScreen(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { viewModel.refreshPermissionAndScan() }) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Rescan music", tint = tokens.textPrimary)
+                }
+                IconButton(onClick = { folderTreeLauncher.launch(null) }) {
+                    Icon(Icons.Filled.CreateNewFolder, contentDescription = "Link music folder", tint = tokens.textPrimary)
+                }
                 IconButton(onClick = { filePickerLauncher.launch(arrayOf("audio/*")) }) {
                     Icon(Icons.Filled.Add, contentDescription = "Pick audio files", tint = tokens.textPrimary)
                 }
@@ -170,7 +220,7 @@ fun MusicScreen(
             }
         }
 
-        // Scoped Audio Permission / File Picker Card when permission not granted
+        // Scoped Audio Permission / Bulk Folder Link Card when permission not granted
         if (!hasPermission) {
             PlayAllCard(
                 elevated = true,
@@ -179,15 +229,15 @@ fun MusicScreen(
                     .padding(horizontal = 16.dp, vertical = 4.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    Text("Access Offline Music", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                    Text("Access Offline Music Automatically", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        "Grant audio library access to scan device songs, or pick individual audio files without permissions.",
+                        "Allow audio access to auto-organize all phone songs into Songs, Albums, Artists, and Folders, or link a Music folder.",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { permissionLauncher.launch(audioPermission) },
                             colors = ButtonDefaults.buttonColors(
@@ -198,8 +248,8 @@ fun MusicScreen(
                         ) {
                             Text("Allow Audio")
                         }
-                        OutlinedButton(onClick = { filePickerLauncher.launch(arrayOf("audio/*")) }) {
-                            Text("Pick Files")
+                        OutlinedButton(onClick = { folderTreeLauncher.launch(null) }) {
+                            Text("Link Folder")
                         }
                     }
                 }
@@ -273,8 +323,19 @@ fun MusicScreen(
                         color = tokens.textSecondary
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedButton(onClick = { filePickerLauncher.launch(arrayOf("audio/*")) }) {
-                        Text("Pick Audio Files")
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { folderTreeLauncher.launch(null) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tokens.playAccent,
+                                contentColor = tokens.onPlayAccent
+                            )
+                        ) {
+                            Text("Link Music Folder")
+                        }
+                        OutlinedButton(onClick = { filePickerLauncher.launch(arrayOf("audio/*")) }) {
+                            Text("Pick Files")
+                        }
                     }
                 }
             }
@@ -317,29 +378,51 @@ fun MusicScreen(
                 }
 
                 MusicSubTab.ALBUMS -> {
-                    val albums = remember(tracks) { tracks.groupBy { it.album }.entries.toList() }
-                    LazyColumn(
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomContentPadding + 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(albums, key = { it.key }) { (album, albumTracks) ->
-                            PlayAllCard(
-                                onClick = {
-                                    playbackController.playAudioQueue(albumTracks, 0)
-                                    onOpenNowPlaying()
-                                }
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CircularCoverArt(artworkUri = albumTracks.firstOrNull()?.artworkUri, title = album, size = 50.dp)
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(album, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("${albumTracks.firstOrNull()?.artist} • ${albumTracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                    val albums = remember(tracks) { tracks.groupBy { it.album }.entries.sortedBy { it.key.lowercase() } }
+                    val openAlbum = selectedCollectionKey?.let { key -> albums.firstOrNull { it.key == key } }
+                    if (openAlbum != null) {
+                        StructuredCollectionTrackList(
+                            collectionTitle = openAlbum.key,
+                            subtitle = "${openAlbum.value.firstOrNull()?.artist ?: "Various Artists"} • ${openAlbum.value.size} tracks",
+                            tracks = openAlbum.value,
+                            favoriteUris = favoriteUris,
+                            onBack = { viewModel.closeCollection() },
+                            onPlayAll = {
+                                playbackController.playAudioQueue(openAlbum.value, 0)
+                                onOpenNowPlaying()
+                            },
+                            onPlayTrack = { idx ->
+                                playbackController.playAudioQueue(openAlbum.value, idx)
+                                onOpenNowPlaying()
+                            },
+                            onPlayNext = { playbackController.playNextInQueue(it) },
+                            onToggleFavorite = { viewModel.toggleFavorite(it) },
+                            bottomPadding = bottomContentPadding
+                        )
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomContentPadding + 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(albums, key = { it.key }) { (album, albumTracks) ->
+                                PlayAllCard(onClick = { viewModel.openCollection(album) }) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CircularCoverArt(artworkUri = albumTracks.firstOrNull()?.artworkUri, title = album, size = 50.dp)
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(album, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${albumTracks.firstOrNull()?.artist} • ${albumTracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                        }
+                                        IconButton(onClick = {
+                                            playbackController.playAudioQueue(albumTracks, 0)
+                                            onOpenNowPlaying()
+                                        }) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = "Play album $album", tint = tokens.playAccent)
+                                        }
                                     }
-                                    Icon(Icons.Filled.Album, contentDescription = null, tint = tokens.selectionAccent)
                                 }
                             }
                         }
@@ -347,27 +430,50 @@ fun MusicScreen(
                 }
 
                 MusicSubTab.ARTISTS -> {
-                    val artists = remember(tracks) { tracks.groupBy { it.artist }.entries.toList() }
-                    LazyColumn(
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomContentPadding + 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(artists, key = { it.key }) { (artist, artistTracks) ->
-                            PlayAllCard(
-                                onClick = {
-                                    playbackController.playAudioQueue(artistTracks, 0)
-                                    onOpenNowPlaying()
-                                }
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Filled.Person, contentDescription = null, tint = tokens.playAccent)
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(artist, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary, maxLines = 1)
-                                        Text("${artistTracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                    val artists = remember(tracks) { tracks.groupBy { it.artist }.entries.sortedBy { it.key.lowercase() } }
+                    val openArtist = selectedCollectionKey?.let { key -> artists.firstOrNull { it.key == key } }
+                    if (openArtist != null) {
+                        StructuredCollectionTrackList(
+                            collectionTitle = openArtist.key,
+                            subtitle = "${openArtist.value.size} tracks",
+                            tracks = openArtist.value,
+                            favoriteUris = favoriteUris,
+                            onBack = { viewModel.closeCollection() },
+                            onPlayAll = {
+                                playbackController.playAudioQueue(openArtist.value, 0)
+                                onOpenNowPlaying()
+                            },
+                            onPlayTrack = { idx ->
+                                playbackController.playAudioQueue(openArtist.value, idx)
+                                onOpenNowPlaying()
+                            },
+                            onPlayNext = { playbackController.playNextInQueue(it) },
+                            onToggleFavorite = { viewModel.toggleFavorite(it) },
+                            bottomPadding = bottomContentPadding
+                        )
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomContentPadding + 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(artists, key = { it.key }) { (artist, artistTracks) ->
+                                PlayAllCard(onClick = { viewModel.openCollection(artist) }) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Filled.Person, contentDescription = null, tint = tokens.playAccent)
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(artist, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary, maxLines = 1)
+                                            Text("${artistTracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                        }
+                                        IconButton(onClick = {
+                                            playbackController.playAudioQueue(artistTracks, 0)
+                                            onOpenNowPlaying()
+                                        }) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = "Play artist $artist", tint = tokens.playAccent)
+                                        }
                                     }
                                 }
                             }
@@ -376,27 +482,89 @@ fun MusicScreen(
                 }
 
                 MusicSubTab.FOLDERS -> {
-                    val folders = remember(tracks) { tracks.groupBy { it.folderName }.entries.toList() }
-                    LazyColumn(
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomContentPadding + 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(folders, key = { it.key }) { (folder, folderTracks) ->
-                            PlayAllCard(
-                                onClick = {
-                                    playbackController.playAudioQueue(folderTracks, 0)
-                                    onOpenNowPlaying()
-                                }
-                            ) {
+                    val folders = remember(tracks) { tracks.groupBy { it.folderName }.entries.sortedBy { it.key.lowercase() } }
+                    val openFolder = selectedCollectionKey?.let { key -> folders.firstOrNull { it.key == key } }
+                    if (openFolder != null) {
+                        StructuredCollectionTrackList(
+                            collectionTitle = openFolder.key,
+                            subtitle = "${openFolder.value.size} audio files",
+                            tracks = openFolder.value,
+                            favoriteUris = favoriteUris,
+                            onBack = { viewModel.closeCollection() },
+                            onPlayAll = {
+                                playbackController.playAudioQueue(openFolder.value, 0)
+                                onOpenNowPlaying()
+                            },
+                            onPlayTrack = { idx ->
+                                playbackController.playAudioQueue(openFolder.value, idx)
+                                onOpenNowPlaying()
+                            },
+                            onPlayNext = { playbackController.playNextInQueue(it) },
+                            onToggleFavorite = { viewModel.toggleFavorite(it) },
+                            bottomPadding = bottomContentPadding
+                        )
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomContentPadding + 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            item(key = "link_audio_folder_bar") {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Filled.Folder, contentDescription = null, tint = tokens.selectionAccent)
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(folder, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
-                                        Text("${folderTracks.size} audio files", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                    Text("Music Folders (${folders.size})", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                                    OutlinedButton(onClick = { folderTreeLauncher.launch(null) }) {
+                                        Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Link Folder")
+                                    }
+                                }
+                            }
+                            if (linkedAudioFolders.isNotEmpty()) {
+                                item(key = "linked_audio_folders_chips") {
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(linkedAudioFolders, key = { it.treeUri }) { lf ->
+                                            Surface(
+                                                color = tokens.elevatedSurface,
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text("Linked: ${lf.displayName}", style = MaterialTheme.typography.labelMedium, color = tokens.textSecondary)
+                                                    IconButton(
+                                                        onClick = { viewModel.removeLinkedFolder(lf.treeUri) },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(Icons.Filled.Close, contentDescription = "Unlink folder", modifier = Modifier.size(14.dp), tint = tokens.textSecondary)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            items(folders, key = { it.key }) { (folder, folderTracks) ->
+                                PlayAllCard(onClick = { viewModel.openCollection(folder) }) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Filled.Folder, contentDescription = null, tint = tokens.selectionAccent)
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(folder, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                                            Text("${folderTracks.size} audio files", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                        }
+                                        IconButton(onClick = {
+                                            playbackController.playAudioQueue(folderTracks, 0)
+                                            onOpenNowPlaying()
+                                        }) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = "Play folder $folder", tint = tokens.playAccent)
+                                        }
                                     }
                                 }
                             }
@@ -569,6 +737,58 @@ private fun AudioTrackRow(
                     tint = if (isFavorite) tokens.playAccent else tokens.textSecondary
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun StructuredCollectionTrackList(
+    collectionTitle: String,
+    subtitle: String,
+    tracks: List<AudioTrackItem>,
+    favoriteUris: Set<String>,
+    onBack: () -> Unit,
+    onPlayAll: () -> Unit,
+    onPlayTrack: (Int) -> Unit,
+    onPlayNext: (AudioTrackItem) -> Unit,
+    onToggleFavorite: (AudioTrackItem) -> Unit,
+    bottomPadding: Dp
+) {
+    val tokens = LocalPlayAllTokens.current
+    LazyColumn(
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomPadding + 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item(key = "collection_header") {
+            PlayAllCard(elevated = true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = tokens.textPrimary)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(collectionTitle, style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                    }
+                    Button(
+                        onClick = onPlayAll,
+                        colors = ButtonDefaults.buttonColors(containerColor = tokens.playAccent, contentColor = tokens.onPlayAccent)
+                    ) {
+                        Text("Play All")
+                    }
+                }
+            }
+        }
+        itemsIndexed(tracks, key = { _, t -> t.uri }) { idx, track ->
+            AudioTrackRow(
+                track = track,
+                isFavorite = track.uri in favoriteUris,
+                onPlay = { onPlayTrack(idx) },
+                onPlayNext = { onPlayNext(track) },
+                onToggleFavorite = { onToggleFavorite(track) }
+            )
         }
     }
 }

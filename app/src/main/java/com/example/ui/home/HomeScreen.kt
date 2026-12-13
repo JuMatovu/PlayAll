@@ -331,32 +331,66 @@ fun HomeScreen(
                     }
                 }
 
-                // Separate local library setup actions when device has no music/videos yet
-                if (allAudioTracks.isEmpty() || allVideos.isEmpty()) {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            if (allAudioTracks.isEmpty()) {
-                                OutlinedButton(
-                                    onClick = onOpenMusicSetup,
-                                    modifier = Modifier.weight(1f)
+                // Device Media Library overview + setup actions
+                item {
+                    val publicVideoCount = allVideos.count { !it.isPrivateVault }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (allAudioTracks.isNotEmpty()) {
+                            PlayAllCard(
+                                onClick = onOpenMusicSetup,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Filled.LibraryMusic, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Set up Music", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Icon(Icons.Filled.LibraryMusic, contentDescription = null, tint = tokens.playAccent, modifier = Modifier.size(20.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text("Music", style = MaterialTheme.typography.labelLarge, color = tokens.textPrimary)
+                                        Text("${allAudioTracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                    }
                                 }
                             }
-                            if (allVideos.isEmpty()) {
-                                OutlinedButton(
-                                    onClick = onOpenVideosSetup,
-                                    modifier = Modifier.weight(1f)
+                        } else {
+                            OutlinedButton(
+                                onClick = onOpenMusicSetup,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Filled.LibraryMusic, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Set up Music", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+
+                        if (publicVideoCount > 0) {
+                            PlayAllCard(
+                                onClick = onOpenVideosSetup,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Add Videos", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Icon(Icons.Filled.VideoLibrary, contentDescription = null, tint = tokens.selectionAccent, modifier = Modifier.size(20.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text("Videos", style = MaterialTheme.typography.labelLarge, color = tokens.textPrimary)
+                                        Text("$publicVideoCount videos", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                    }
                                 }
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onOpenVideosSetup,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Add Videos", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

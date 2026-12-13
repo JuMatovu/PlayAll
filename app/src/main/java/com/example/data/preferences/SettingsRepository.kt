@@ -32,7 +32,8 @@ data class UserSettings(
     val privateVaultPinHash: String? = null,
     val musicSortOrder: String = "TITLE_ASC",
     val lastAudioUri: String? = null,
-    val lastAudioPositionMs: Long = 0L
+    val lastAudioPositionMs: Long = 0L,
+    val hasPromptedAudioPermission: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -54,6 +55,7 @@ class SettingsRepository(private val context: Context) {
         val MUSIC_SORT_ORDER = stringPreferencesKey("music_sort_order")
         val LAST_AUDIO_URI = stringPreferencesKey("last_audio_uri")
         val LAST_AUDIO_POS_MS = stringPreferencesKey("last_audio_pos_ms")
+        val HAS_PROMPTED_AUDIO_PERMISSION = booleanPreferencesKey("has_prompted_audio_permission")
     }
 
     val settingsFlow: Flow<UserSettings> = context.playAllDataStore.data.map { prefs ->
@@ -93,7 +95,8 @@ class SettingsRepository(private val context: Context) {
             privateVaultPinHash = prefs[Keys.PRIVATE_VAULT_PIN_HASH],
             musicSortOrder = prefs[Keys.MUSIC_SORT_ORDER] ?: "TITLE_ASC",
             lastAudioUri = prefs[Keys.LAST_AUDIO_URI],
-            lastAudioPositionMs = prefs[Keys.LAST_AUDIO_POS_MS]?.toLongOrNull() ?: 0L
+            lastAudioPositionMs = prefs[Keys.LAST_AUDIO_POS_MS]?.toLongOrNull() ?: 0L,
+            hasPromptedAudioPermission = prefs[Keys.HAS_PROMPTED_AUDIO_PERMISSION] ?: false
         )
     }
 
@@ -139,6 +142,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun markWelcomeSeen() {
         context.playAllDataStore.edit { it[Keys.HAS_SEEN_WELCOME] = true }
+    }
+
+    suspend fun markAudioPermissionPrompted() {
+        context.playAllDataStore.edit { it[Keys.HAS_PROMPTED_AUDIO_PERMISSION] = true }
     }
 
     suspend fun setLastLiveChannelKey(channelKey: String?) {
