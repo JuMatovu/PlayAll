@@ -11,7 +11,9 @@ import androidx.room.Relation
     indices = [
         Index(value = ["countryCode"]),
         Index(value = ["name"]),
-        Index(value = ["sourceNamespace"])
+        Index(value = ["sourceNamespace"]),
+        Index(value = ["canonicalStationId"]),
+        Index(value = ["epgChannelId"])
     ]
 )
 data class ChannelEntity(
@@ -25,7 +27,11 @@ data class ChannelEntity(
     val isAdult: Boolean = false,
     val hasExplicitSafetyMetadata: Boolean = false,
     val primaryGroup: String = "Other",
-    val sourceNamespace: String = "builtin"
+    val sourceNamespace: String = "builtin",
+    val canonicalStationId: String = "",
+    val feedLabel: String? = null,
+    val languageNames: String? = null,
+    val epgChannelId: String? = null
 )
 
 @Entity(
@@ -44,7 +50,10 @@ data class StreamSourceEntity(
     val qualityLabel: String? = null,
     val isHls: Boolean = true,
     val sourceNamespace: String = "builtin",
-    val priority: Int = 0
+    val priority: Int = 0,
+    val repoId: String = "builtin",
+    val sourceLabel: String = "IPTV-org",
+    val bandwidthHintKbps: Int? = null
 )
 
 @Entity(tableName = "categories")
@@ -72,7 +81,9 @@ data class FavoriteChannelEntity(
     val addedAt: Long,
     val channelNameSnapshot: String,
     val logoSnapshot: String?,
-    val countrySnapshot: String
+    val countrySnapshot: String,
+    val canonicalStationId: String? = null,
+    val sourceNamespace: String = "builtin"
 )
 
 @Entity(tableName = "watch_history")
@@ -81,7 +92,9 @@ data class WatchHistoryEntity(
     val channelName: String,
     val logoUrl: String?,
     val countryCode: String,
-    val watchedAt: Long
+    val watchedAt: Long,
+    val canonicalStationId: String? = null,
+    val sourceNamespace: String = "builtin"
 )
 
 @Entity(tableName = "directory_sync_state")
@@ -92,6 +105,44 @@ data class DirectorySyncStateEntity(
     val lastModified: String?,
     val channelCount: Int,
     val lastError: String?
+)
+
+@Entity(tableName = "iptv_source_configs")
+data class IptvSourceConfigEntity(
+    @PrimaryKey val sourceId: String,
+    val displayName: String,
+    val playlistUrl: String,
+    val isEnabled: Boolean = true,
+    val refreshIntervalHours: Int = 24,
+    val lastAttemptAt: Long = 0L,
+    val lastSuccessAt: Long = 0L,
+    val lastGoodCount: Int = 0,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val lastError: String? = null
+)
+
+@Entity(
+    tableName = "stream_endpoint_metrics",
+    indices = [
+        Index(value = ["channelKey"]),
+        Index(value = ["canonicalStationId"])
+    ]
+)
+data class StreamEndpointMetricEntity(
+    @PrimaryKey val sourceUrlHash: String,
+    val channelKey: String,
+    val canonicalStationId: String,
+    val url: String,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val totalBufferEvents: Int = 0,
+    val avgStartupMs: Long = 0L,
+    val stabilityScore: Float = 1.0f,
+    val measuredBitrateKbps: Int = 0,
+    val lastSuccessAt: Long = 0L,
+    val lastFailureAt: Long = 0L,
+    val isUserPreferred: Boolean = false
 )
 
 @Entity(tableName = "user_playlists")
@@ -127,7 +178,18 @@ data class XmltvProgramEntity(
     val title: String,
     val description: String?,
     val startEpochMs: Long,
-    val endEpochMs: Long
+    val endEpochMs: Long,
+    val category: String? = null
+)
+
+@Entity(tableName = "xmltv_reminders")
+data class XmltvProgramReminderEntity(
+    @PrimaryKey val programReminderKey: String,
+    val channelId: String,
+    val channelName: String,
+    val title: String,
+    val startEpochMs: Long,
+    val notifyAtEpochMs: Long
 )
 
 @Entity(tableName = "video_progress")

@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.BroadcastOnPersonal
+import androidx.compose.material.icons.filled.CalendarViewDay
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PlayArrow
@@ -64,12 +65,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -77,6 +76,7 @@ import com.example.R
 import com.example.data.iptv.CountryNames
 import com.example.data.iptv.OfficialCategories
 import com.example.data.local.ChannelWithStreams
+import com.example.data.local.XmltvProgramEntity
 import com.example.playback.PlayAllPlaybackController
 import com.example.playback.PlaybackUiState
 import com.example.ui.components.ChannelLogoBadge
@@ -115,11 +115,17 @@ fun LiveTvScreen(
     val totalCount by viewModel.totalChannelCount.collectAsStateWithLifecycle()
     val activeInlineChannel by viewModel.activeInlineChannel.collectAsStateWithLifecycle()
     val nowAndNextPrograms by viewModel.nowAndNextPrograms.collectAsStateWithLifecycle()
+    val nowProgramsMap by viewModel.nowProgramsByEpgId.collectAsStateWithLifecycle()
+    val guideChannels by viewModel.guideChannels.collectAsStateWithLifecycle()
+    val guidePrograms by viewModel.guidePrograms.collectAsStateWithLifecycle()
+    val guideDayOffset by viewModel.guideDayOffset.collectAsStateWithLifecycle()
+    val reminderKeys by viewModel.xmltvReminderKeys.collectAsStateWithLifecycle()
     val activeFootballChannel by footballViewModel.activeFootballChannel.collectAsStateWithLifecycle()
     val liveMatchCount by footballViewModel.liveMatchCount.collectAsStateWithLifecycle()
 
     val gridState = rememberLazyGridState()
     var showCountryMenu by remember { mutableStateOf(false) }
+    var showGuideSheet by remember { mutableStateOf(false) }
     var liveTvMode by rememberSaveable { mutableStateOf(LiveTvMode.CHANNELS) }
 
     LaunchedEffect(Unit) {
@@ -165,7 +171,25 @@ fun LiveTvScreen(
         )
     }
 
-    // Fullscreen player takes entire viewport
+    if (showGuideSheet) {
+        TvGuideSheet(
+            channels = guideChannels.ifEmpty { channels },
+            programs = guidePrograms,
+            dayOffset = guideDayOffset,
+            reminderKeys = reminderKeys,
+            onSelectDayOffset = { viewModel.loadTvGuide(it) },
+            onPlayChannel = { ch ->
+                liveTvMode = LiveTvMode.CHANNELS
+                viewModel.openChannelPlayer(ch)
+                playbackController.playLiveChannel(ch)
+            },
+            onToggleProgramReminder = { prog, chName ->
+                viewModel.toggleProgramReminder(prog, chName)
+            },
+            onDismiss = { showGuideSheet = false }
+        )
+    }
+
     if (isFullscreen && liveTvMode == LiveTvMode.FOOTBALL && activeFootballChannel != null) {
         FootballHubScreen(
             viewModel = footballViewModel,
@@ -212,7 +236,14 @@ fun LiveTvScreen(
             onSelectTrack = { playbackController.selectTrack(it) },
             onResetVideoQualityAuto = { playbackController.clearVideoQualityOverride() },
             onEnterPip = onEnterPip,
-            onSelectLiveSource = { playbackController.switchLiveSource(it) }
+            onSelectLiveSource = { playbackController.switchLiveSource(it) },
+            onSelectLiveSourceRemember = { idx, remember -> playbackController.switchLiveSource(idx, remember) },
+            onSeekRelative = { playbackController.seekRelative(it) },
+            onTogglePlayPause = { playbackController.togglePlayPause() },
+            onSwitchPreviousChannel = {
+                playbackController.switchToPreviousChannel()?.let { viewModel.openChannelPlayer(it) }
+            },
+            onCancelFailover = { playbackController.cancelFailover() }
         )
         return
     }
@@ -230,7 +261,7 @@ fun LiveTvScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 Icon(
                     imageVector = Icons.Filled.BroadcastOnPersonal,
                     contentDescription = null,
@@ -245,23 +276,38 @@ fun LiveTvScreen(
                         color = tokens.textPrimary
                     )
                     val syncSummary = when {
-                        isRefreshing -> "Refreshing directory..."
+                        isRefreshing -> "Refreshing directories..."
                         syncState != null && syncState!!.lastSuccessAt > 0L -> {
                             val rel = DateUtils.getRelativeTimeSpanString(syncState!!.lastSuccessAt)
                             "${totalCount} stations • Updated $rel"
                         }
-                        else -> "iptv-org public directory"
+                        else -> "Multi-source public TV directory"
                     }
                     Text(
                         text = syncSummary,
                         style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
             if (liveTvMode == LiveTvMode.CHANNELS) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            viewModel.loadTvGuide(0)
+                            showGuideSheet = true
+                        },
+                        modifier = Modifier.testTag("livetv_open_guide")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CalendarViewDay,
+                            contentDescription = "Open TV Guide",
+                            tint = tokens.playAccent
+                        )
+                    }
                     IconButton(
                         onClick = { onToggleCompactList(!compactListMode) },
                         modifier = Modifier.testTag("livetv_toggle_layout")
@@ -365,16 +411,14 @@ fun LiveTvScreen(
                 playbackController = playbackController,
                 playbackState = playbackState,
                 favoriteChannelKeys = favoriteKeys,
-                onToggleFavoriteChannel = {
-                    viewModel.toggleFavorite(it)
-                },
+                onToggleFavoriteChannel = { viewModel.toggleFavorite(it) },
                 isFullscreen = false,
                 onSetFullscreen = onSetFullscreen,
                 onEnterPip = onEnterPip,
                 bottomContentPadding = bottomContentPadding
             )
         } else {
-            // Inline 16:9 Live Player (above channel list)
+            // Inline 16:9 Live Player
             if (activeInlineChannel != null) {
                 LiveTvPlayerSection(
                     channel = activeInlineChannel!!,
@@ -405,11 +449,18 @@ fun LiveTvScreen(
                     onSelectTrack = { playbackController.selectTrack(it) },
                     onResetVideoQualityAuto = { playbackController.clearVideoQualityOverride() },
                     onEnterPip = onEnterPip,
-                    onSelectLiveSource = { playbackController.switchLiveSource(it) }
+                    onSelectLiveSource = { playbackController.switchLiveSource(it) },
+                    onSelectLiveSourceRemember = { idx, remember -> playbackController.switchLiveSource(idx, remember) },
+                    onSeekRelative = { playbackController.seekRelative(it) },
+                    onTogglePlayPause = { playbackController.togglePlayPause() },
+                    onSwitchPreviousChannel = {
+                        playbackController.switchToPreviousChannel()?.let { viewModel.openChannelPlayer(it) }
+                    },
+                    onCancelFailover = { playbackController.cancelFailover() }
                 )
             }
 
-            // Visible Search + Country Picker + Favorites shortcut
+            // Visible Search + Country Picker + Guide Trigger
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -488,9 +539,9 @@ fun LiveTvScreen(
                 }
             }
 
-            // Category Filter Chips (All, Favorites, 9 official categories, Other)
+            // Category Filter Chips
             val filterChips = remember {
-                listOf("ALL" to "All", "FAVORITES" to "Favorites") + OfficialCategories.ordered + ("other" to "Other")
+                listOf("ALL" to "All", "FAVORITES" to "Favorites", "TV_GUIDE" to "TV Guide") + OfficialCategories.ordered + ("other" to "Other")
             }
 
             LazyRow(
@@ -501,18 +552,38 @@ fun LiveTvScreen(
                     val isSelected = selectedCategory == id
                     FilterChip(
                         selected = isSelected,
-                        onClick = { viewModel.selectCategory(id) },
-                        label = { Text(label) },
-                        leadingIcon = if (id == "FAVORITES") {
-                            {
-                                Icon(
-                                    imageVector = Icons.Filled.Star,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = if (isSelected) tokens.onSelectionAccent else tokens.playAccent
-                                )
+                        onClick = {
+                            if (id == "TV_GUIDE") {
+                                viewModel.loadTvGuide(0)
+                                showGuideSheet = true
+                            } else {
+                                viewModel.selectCategory(id)
                             }
-                        } else null,
+                        },
+                        label = { Text(label) },
+                        leadingIcon = when (id) {
+                            "FAVORITES" -> {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Filled.Star,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = if (isSelected) tokens.onSelectionAccent else tokens.playAccent
+                                    )
+                                }
+                            }
+                            "TV_GUIDE" -> {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Filled.CalendarViewDay,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = tokens.playAccent
+                                    )
+                                }
+                            }
+                            else -> null
+                        },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = tokens.selectionAccent,
                             selectedLabelColor = tokens.onSelectionAccent,
@@ -524,7 +595,6 @@ fun LiveTvScreen(
                 }
             }
 
-            // Sync error / status banner (non-blocking; cached stations remain usable)
             if (!syncMessage.isNullOrBlank()) {
                 Surface(
                     color = tokens.elevatedSurface,
@@ -551,7 +621,6 @@ fun LiveTvScreen(
                 }
             }
 
-            // Kids Genre Disclaimer when Kids filter is active
             if (selectedCategory == "kids") {
                 Text(
                     text = stringResource(R.string.kids_genre_disclaimer),
@@ -561,7 +630,6 @@ fun LiveTvScreen(
                 )
             }
 
-            // Responsive Grid / Compact List
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val cols = when {
                     compactListMode -> 1
@@ -576,14 +644,12 @@ fun LiveTvScreen(
                             CircularProgressIndicator(color = tokens.playAccent)
                             Spacer(modifier = Modifier.height(12.dp))
                             Text("Loading Live TV directory...", style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary)
-                            Text("Fetching public iptv-org stations", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                            Text("Syncing public IPTV station directories", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
                         }
                     }
                 } else if (channels.isEmpty()) {
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
+                        modifier = Modifier.fillMaxSize().padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -596,9 +662,7 @@ fun LiveTvScreen(
                                 Spacer(modifier = Modifier.height(8.dp))
                                 favoritesList.take(5).forEach { fav ->
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 4.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
@@ -610,21 +674,13 @@ fun LiveTvScreen(
                                 }
                             } else {
                                 Text(
-                                    text = if (totalCount == 0) {
-                                        "No cached channels available offline yet."
-                                    } else {
-                                        "No stations match these filters."
-                                    },
+                                    text = if (totalCount == 0) "No cached channels available offline yet." else "No stations match these filters.",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = tokens.textPrimary
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = if (totalCount == 0) {
-                                        "Connect to the internet and tap Retry to load stations."
-                                    } else {
-                                        "Try clearing your country, genre, or search filters."
-                                    },
+                                    text = if (totalCount == 0) "Connect to the internet and tap Retry to load stations." else "Try clearing your country, genre, or search filters.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = tokens.textSecondary
                                 )
@@ -668,7 +724,6 @@ fun LiveTvScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        // Watch Again / Featured Preferred Country Strip
                         if (activeInlineChannel == null && (recentEntry != null || featuredFallback != null)) {
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 WatchAgainStrip(
@@ -690,7 +745,6 @@ fun LiveTvScreen(
                             }
                         }
 
-                        // Country of origin disclaimer
                         if (selectedCountry != "ALL") {
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 Text(
@@ -704,9 +758,13 @@ fun LiveTvScreen(
                         items(channels, key = { it.channel.channelKey }) { item ->
                             val isFav = item.channel.channelKey in favoriteKeys
                             val isPlayingThis = activeInlineChannel?.channel?.channelKey == item.channel.channelKey
+                            val epgLookup = (item.channel.epgChannelId?.takeIf { it.isNotBlank() } ?: item.channel.tvgId)?.lowercase()
+                            val nowNext = epgLookup?.let { nowProgramsMap[it] ?: nowProgramsMap[it.substringBefore("@")] }.orEmpty()
+
                             if (compactListMode) {
                                 ChannelCompactRow(
                                     item = item,
+                                    nowAndNext = nowNext,
                                     isFavorite = isFav,
                                     isSelected = isPlayingThis,
                                     onPlay = {
@@ -718,6 +776,7 @@ fun LiveTvScreen(
                             } else {
                                 ChannelGridCard(
                                     item = item,
+                                    nowAndNext = nowNext,
                                     isFavorite = isFav,
                                     isSelected = isPlayingThis,
                                     onPlay = {
@@ -767,38 +826,19 @@ private fun WatchAgainStrip(
                 )
         )
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             ChannelLogoBadge(name = stationName, logoUrl = logoUrl, size = 54.dp)
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title.uppercase(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.playAccent
-                )
-                Text(
-                    text = stationName,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = tokens.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = CountryNames.resolveName(countryCode),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.textSecondary
-                )
+                Text(title.uppercase(), style = MaterialTheme.typography.labelSmall, color = tokens.playAccent)
+                Text(stationName, style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(CountryNames.resolveName(countryCode), style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
             }
             Button(
                 onClick = onWatchLive,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.playAccent,
-                    contentColor = tokens.onPlayAccent
-                ),
+                colors = ButtonDefaults.buttonColors(containerColor = tokens.playAccent, contentColor = tokens.onPlayAccent),
                 shape = RoundedCornerShape(999.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 modifier = Modifier.testTag("livetv_watch_again_button")
@@ -814,12 +854,16 @@ private fun WatchAgainStrip(
 @Composable
 private fun ChannelGridCard(
     item: ChannelWithStreams,
+    nowAndNext: List<XmltvProgramEntity>,
     isFavorite: Boolean,
     isSelected: Boolean,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
     val tokens = LocalPlayAllTokens.current
+    val nowProg = nowAndNext.firstOrNull()
+    val remMins = nowProg?.let { ((it.endEpochMs - System.currentTimeMillis()) / 60_000L).coerceAtLeast(1L) }
+
     PlayAllCard(
         elevated = isSelected,
         onClick = onPlay,
@@ -827,21 +871,13 @@ private fun ChannelGridCard(
             .fillMaxWidth()
             .testTag("channel_card_${item.channel.channelKey}")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                ChannelLogoBadge(
-                    name = item.channel.name,
-                    logoUrl = item.channel.logoUrl,
-                    size = 56.dp
-                )
+                ChannelLogoBadge(name = item.channel.name, logoUrl = item.channel.logoUrl, size = 56.dp)
                 IconButton(
                     onClick = onToggleFavorite,
                     modifier = Modifier.testTag("fav_btn_${item.channel.channelKey}")
@@ -854,21 +890,25 @@ private fun ChannelGridCard(
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
+            Text(item.channel.name, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = item.channel.name,
-                style = MaterialTheme.typography.titleSmall,
-                color = tokens.textPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "${item.channel.countryCode} • ${item.channel.primaryGroup}",
+                text = listOfNotNull(item.channel.countryCode, item.channel.primaryGroup, item.channel.languageNames).joinToString(" • "),
                 style = MaterialTheme.typography.bodySmall,
                 color = if (isSelected) tokens.playAccent else tokens.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (nowProg != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Now: ${nowProg.title} (${remMins}m left)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.playAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -876,33 +916,29 @@ private fun ChannelGridCard(
 @Composable
 private fun ChannelCompactRow(
     item: ChannelWithStreams,
+    nowAndNext: List<XmltvProgramEntity>,
     isFavorite: Boolean,
     isSelected: Boolean,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
     val tokens = LocalPlayAllTokens.current
+    val nowProg = nowAndNext.firstOrNull()
+    val nextProg = nowAndNext.getOrNull(1)
+
     PlayAllCard(
         elevated = isSelected,
         onClick = onPlay,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             ChannelLogoBadge(name = item.channel.name, logoUrl = item.channel.logoUrl, size = 46.dp, cornerRadius = 10.dp)
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.channel.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = tokens.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Text(item.channel.name, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     text = "${item.channel.countryName} • ${item.channel.primaryGroup}",
                     style = MaterialTheme.typography.bodySmall,
@@ -910,6 +946,18 @@ private fun ChannelCompactRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (nowProg != null) {
+                    Text(
+                        text = buildString {
+                            append("Now: ${nowProg.title}")
+                            if (nextProg != null) append(" • Next: ${nextProg.title}")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.playAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             IconButton(onClick = onToggleFavorite) {
                 Icon(

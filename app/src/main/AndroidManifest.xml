@@ -51,6 +51,10 @@
         <receiver
             android:name=".data.football.MatchReminderReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".data.iptv.XmltvProgramReminderReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

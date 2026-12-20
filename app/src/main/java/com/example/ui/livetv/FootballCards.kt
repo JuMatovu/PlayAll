@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.football.DateTimeCompat
 import com.example.data.local.ChannelWithStreams
 import com.example.data.local.FootballMatchEntity
 import com.example.data.local.LeagueStandingEntity
@@ -55,16 +56,16 @@ import com.example.ui.components.ChannelLogoBadge
 import com.example.ui.components.PlayAllCard
 import com.example.ui.theme.LocalPlayAllTokens
 import com.example.ui.theme.PlayAllWarningAmber
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
 @Composable
 fun FootballMatchCard(
     item: MatchWithBroadcasts,
+    timeZone: TimeZone = TimeZone.getDefault(),
     favoriteTeamIds: Set<String>,
     isReminderSet: Boolean,
+    onOpenDetails: (MatchWithBroadcasts) -> Unit = {},
     onToggleFavoriteTeam: (teamId: String, teamName: String, badgeUrl: String?) -> Unit,
     onToggleReminder: (FootballMatchEntity) -> Unit,
     onWatchLive: (MatchWithBroadcasts) -> Unit,
@@ -74,10 +75,14 @@ fun FootballMatchCard(
     val match = item.match
     val verifiedStreams = item.verifiedStreams
     val isLive = match.status == "LIVE" || match.status == "HALFTIME"
-    val kickoffLabel = remember(match.kickoffEpochMs) { formatLocalKickoff(match.kickoffEpochMs) }
+    val kickoffLabel = remember(match.kickoffEpochMs, timeZone.id, match.kickoffDatePrecision) {
+        if (match.kickoffDatePrecision == "DATE_ONLY") "Time TBD"
+        else DateTimeCompat.formatKickoffTime(match.kickoffEpochMs, timeZone, includeDay = true)
+    }
 
     PlayAllCard(
         elevated = isLive,
+        onClick = { onOpenDetails(item) },
         modifier = Modifier
             .fillMaxWidth()
             .testTag("football_match_card_${match.matchId}")
@@ -88,7 +93,6 @@ fun FootballMatchCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Top header: Competition + Kickoff/Status pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -123,7 +127,6 @@ fun FootballMatchCard(
                 )
             }
 
-            // Scoreboard row: Home Team + Score + Away Team
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -174,34 +177,36 @@ fun FootballMatchCard(
                 )
             }
 
-            // Action footer: Reminder + Watch Live ONLY when verifiedStreams.isNotEmpty()
+            // Action footer: Reminder + Highlights + Strict Broadcast Gate
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(
-                    onClick = { onToggleReminder(match) },
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isReminderSet) tokens.selectionAccent else tokens.glassHighlightBorder
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("match_reminder_${match.matchId}")
-                ) {
-                    Icon(
-                        imageVector = if (isReminderSet) Icons.Filled.NotificationsActive else Icons.Outlined.NotificationsNone,
-                        contentDescription = null,
-                        tint = if (isReminderSet) tokens.selectionAccent else tokens.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isReminderSet) "Reminded" else "Remind me",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isReminderSet) tokens.selectionAccent else tokens.textPrimary
-                    )
+                if (match.status != "FINISHED" && match.status != "CANCELLED") {
+                    OutlinedButton(
+                        onClick = { onToggleReminder(match) },
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isReminderSet) tokens.selectionAccent else tokens.glassHighlightBorder
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("match_reminder_${match.matchId}")
+                    ) {
+                        Icon(
+                            imageVector = if (isReminderSet) Icons.Filled.NotificationsActive else Icons.Outlined.NotificationsNone,
+                            contentDescription = null,
+                            tint = if (isReminderSet) tokens.selectionAccent else tokens.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isReminderSet) "Reminded" else "Remind me",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isReminderSet) tokens.selectionAccent else tokens.textPrimary
+                        )
+                    }
                 }
 
                 val firstHighlight = item.highlights.firstOrNull()
@@ -217,7 +222,6 @@ fun FootballMatchCard(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // STRICT BROADCAST GATE: never render Watch Live unless an authorized, verified broadcast exists
                 if (verifiedStreams.isNotEmpty()) {
                     val primary = verifiedStreams.first()
                     val isExternal = primary.requiresExternalLaunch ||
@@ -238,8 +242,16 @@ fun FootballMatchCard(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Watch Live", style = MaterialTheme.typography.labelLarge)
+                        Text(if (isExternal) "Open Broadcaster" else "Watch Live", style = MaterialTheme.typography.labelLarge)
                     }
+                } else {
+                    Text(
+                        text = match.broadcasterSummary?.let { "TV: $it" } ?: "No broadcast listed",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -323,8 +335,10 @@ private fun MatchStatusBadge(status: String, minute: String?, kickoffLabel: Stri
     val (bg, fg, text) = when (status) {
         "LIVE" -> Triple(tokens.liveBadge, tokens.onLiveBadge, "LIVE ${minute ?: ""}".trim())
         "HALFTIME" -> Triple(PlayAllWarningAmber, Color(0xFF1A1100), "HT")
-        "FINISHED" -> Triple(tokens.elevatedSurface, tokens.textSecondary, "FT")
-        "POSTPONED" -> Triple(tokens.elevatedSurface, PlayAllWarningAmber, "POSTP")
+        "INTERRUPTED" -> Triple(PlayAllWarningAmber, Color(0xFF1A1100), minute ?: "SUSP")
+        "FINISHED" -> Triple(tokens.elevatedSurface, tokens.textSecondary, minute ?: "FT")
+        "POSTPONED" -> Triple(tokens.elevatedSurface, PlayAllWarningAmber, "PST")
+        "CANCELLED" -> Triple(tokens.elevatedSurface, tokens.liveBadge, "CANC")
         else -> Triple(tokens.selectionAccent.copy(alpha = 0.18f), tokens.selectionAccent, kickoffLabel)
     }
     Surface(color = bg, shape = RoundedCornerShape(999.dp)) {
@@ -540,8 +554,5 @@ fun streamTypeLabel(stream: MatchStreamEntity): String {
 }
 
 fun formatLocalKickoff(epochMs: Long): String {
-    if (epochMs <= 0L) return "TBD"
-    val fmt = SimpleDateFormat("EEE HH:mm", Locale.getDefault())
-    fmt.timeZone = TimeZone.getDefault()
-    return fmt.format(Date(epochMs))
+    return DateTimeCompat.formatKickoffTime(epochMs, TimeZone.getDefault(), includeDay = true)
 }

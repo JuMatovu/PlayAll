@@ -23,12 +23,32 @@ interface FootballDao {
             WHEN 'LIVE' THEN 0
             WHEN 'HALFTIME' THEN 1
             WHEN 'SCHEDULED' THEN 2
-            ELSE 3
+            WHEN 'FINISHED' THEN 3
+            ELSE 4
           END,
           kickoffEpochMs ASC
         """
     )
     fun observeMatches(competitionCode: String): Flow<List<MatchWithBroadcasts>>
+
+    @Transaction
+    @Query("SELECT * FROM football_matches WHERE matchId = :matchId LIMIT 1")
+    suspend fun getMatchWithBroadcasts(matchId: String): MatchWithBroadcasts?
+
+    @Query("SELECT * FROM football_matches")
+    suspend fun getAllMatchesSnapshot(): List<FootballMatchEntity>
+
+    @Query("UPDATE football_matches SET detailJson = :detailJson, broadcasterSummary = COALESCE(:broadcasterSummary, broadcasterSummary) WHERE matchId = :matchId")
+    suspend fun updateMatchDetails(matchId: String, detailJson: String?, broadcasterSummary: String?)
+
+    @Query("SELECT * FROM football_sync_state WHERE scopeKey = :scopeKey LIMIT 1")
+    fun observeSyncState(scopeKey: String = "all_matches"): Flow<FootballSyncStateEntity?>
+
+    @Query("SELECT * FROM football_sync_state WHERE scopeKey = :scopeKey LIMIT 1")
+    suspend fun getSyncState(scopeKey: String = "all_matches"): FootballSyncStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSyncState(state: FootballSyncStateEntity)
 
     @Query(
         """
@@ -105,9 +125,21 @@ interface FootballDao {
     ) {
         if (competitions.isNotEmpty()) insertCompetitions(competitions)
         if (matches.isNotEmpty()) {
+            val existingDetails = getAllMatchesSnapshot()
+                .filter { !it.detailJson.isNullOrBlank() }
+                .associate { it.matchId to (it.detailJson to it.broadcasterSummary) }
+            val mergedWithCachedDetails = matches.map { m ->
+                val cached = existingDetails[m.matchId]
+                if (cached != null && m.detailJson.isNullOrBlank()) {
+                    m.copy(
+                        detailJson = cached.first,
+                        broadcasterSummary = m.broadcasterSummary ?: cached.second
+                    )
+                } else m
+            }
             clearMatchStreams()
             clearMatches()
-            matches.chunked(300).forEach { insertMatches(it) }
+            mergedWithCachedDetails.chunked(300).forEach { insertMatches(it) }
             if (streams.isNotEmpty()) streams.chunked(300).forEach { insertMatchStreams(it) }
         } else if (streams.isNotEmpty()) {
             clearMatchStreams()

@@ -16,12 +16,14 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.example.data.iptv.IptvDirectoryRepository
+import com.example.data.iptv.RankedStreamEndpoint
 import com.example.data.local.ChannelEntity
 import com.example.data.local.ChannelWithStreams
 import com.example.data.local.MatchStreamEntity
@@ -40,10 +42,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 enum class PlaybackStatus {
     IDLE,
@@ -89,7 +93,14 @@ data class PlaybackUiState(
     val activeMediaUri: String? = null,
     val activeFolderName: String = "",
     val isLive: Boolean = false,
+    val liveCapabilityMode: LiveCapabilityMode = LiveCapabilityMode.LIVE_ONLY,
     val isBehindLiveEdge: Boolean = false,
+    val liveEdgeLagSeconds: Long = 0L,
+    val liveWindowSeekable: Boolean = false,
+    val timeShiftBypassReason: String? = null,
+    val seekStepSeconds: Int = 10,
+    val configuredTimeShiftSeconds: Int = 0,
+    val timeShiftBufferedSeconds: Long = 0L,
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
@@ -105,6 +116,10 @@ data class PlaybackUiState(
     val currentSourceIndex: Int = 0,
     val totalSources: Int = 0,
     val sourceLabels: List<String> = emptyList(),
+    val rankedEndpoints: List<RankedStreamEndpoint> = emptyList(),
+    val isFailoverInProgress: Boolean = false,
+    val hasPreviousChannel: Boolean = false,
+    val previousChannelName: String? = null,
     val retryAttempt: Int = 0,
     val errorMessage: String? = null,
     val diagnosticsSummary: String? = null,
@@ -121,6 +136,26 @@ class PlayAllPlaybackController(
     private val iptvRepository: IptvDirectoryRepository,
     private val localMediaRepository: LocalMediaRepository
 ) {
+    companion object {
+        /**
+         * Pure clamped seek computation protecting against seeking before 0 or past VOD end / live edge.
+         */
+        fun computeClampedSeekTarget(
+            currentPosMs: Long,
+            deltaMs: Long,
+            maxBoundaryMs: Long,
+            allowLiveSeek: Boolean,
+            isLive: Boolean
+        ): Long? {
+            if (isLive && !allowLiveSeek) return null
+            val raw = currentPosMs + deltaMs
+            return if (maxBoundaryMs > 0L) raw.coerceIn(0L, maxBoundaryMs) else raw.coerceAtLeast(0L)
+        }
+
+        fun accumulateSeekHud(previousAccumSec: Int, deltaSec: Int): Int =
+            previousAccumSec + deltaSec
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _uiState = MutableStateFlow(PlaybackUiState())
@@ -131,15 +166,37 @@ class PlayAllPlaybackController(
 
     private var currentRequestId = 0L
     private var activeLiveChannel: ChannelWithStreams? = null
+    private var previousLiveChannel: ChannelWithStreams? = null
     private var activeLiveSources: List<StreamSourceEntity> = emptyList()
+    private var rankedLiveEndpoints: List<RankedStreamEndpoint> = emptyList()
     private var retryJob: Job? = null
     private var positionJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var historyRecordedForRequestId: Long = -1L
 
+    private var endpointAttemptStartMs: Long = 0L
+    private var endpointSuccessReportedForReq: Long = -1L
+    private var endpointBufferEvents: Int = 0
+    private var userExplicitlyPaused: Boolean = false
+    private var usingLocalTimeShiftForCurrentStream: Boolean = false
+
     private var equalizer: Equalizer? = null
     private var lastAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var isNetworkCallbackRegistered = false
+
+    init {
+        scope.launch {
+            settingsRepository.settingsFlow.collectLatest { settings ->
+                _uiState.update {
+                    it.copy(
+                        seekStepSeconds = settings.seekStepSeconds,
+                        configuredTimeShiftSeconds = settings.timeShiftSeconds
+                    )
+                }
+                PlaybackService.timeShiftManagerInstance?.configuredWindowSeconds = settings.timeShiftSeconds
+            }
+        }
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -154,6 +211,7 @@ class PlayAllPlaybackController(
                         it.copy(
                             status = PlaybackStatus.BUFFERING,
                             retryAttempt = 0,
+                            isFailoverInProgress = false,
                             errorMessage = null,
                             diagnosticsSummary = "Network restored — reconnecting..."
                         )
@@ -164,7 +222,6 @@ class PlayAllPlaybackController(
         }
     }
 
-    // Saved music session when switching to Live TV so music can be restored cleanly without auto-resuming
     private var savedAudioQueue: List<AudioTrackItem> = emptyList()
     private var savedAudioIndex: Int = 0
     private var savedAudioPositionMs: Long = 0L
@@ -173,10 +230,16 @@ class PlayAllPlaybackController(
         override fun onPlaybackStateChanged(playbackState: Int) {
             val controller = mediaController ?: return
             val st = _uiState.value
+            if (playbackState == Player.STATE_BUFFERING && st.activeKind == ActiveMediaKind.LIVE_TV) {
+                endpointBufferEvents++
+            }
             val status = when (playbackState) {
                 Player.STATE_IDLE -> if (st.errorMessage != null) PlaybackStatus.ERROR else PlaybackStatus.IDLE
                 Player.STATE_BUFFERING -> PlaybackStatus.BUFFERING
-                Player.STATE_READY -> if (controller.playWhenReady) PlaybackStatus.PLAYING else PlaybackStatus.PAUSED
+                Player.STATE_READY -> {
+                    // Strict pause persistence across rotation / PiP / controller reconnect
+                    if (userExplicitlyPaused || !controller.playWhenReady) PlaybackStatus.PAUSED else PlaybackStatus.PLAYING
+                }
                 Player.STATE_ENDED -> PlaybackStatus.ENDED
                 else -> PlaybackStatus.IDLE
             }
@@ -184,11 +247,12 @@ class PlayAllPlaybackController(
                 it.copy(
                     status = status,
                     durationMs = controller.duration.takeIf { d -> d > 0 && d != C.TIME_UNSET } ?: it.durationMs,
-                    errorMessage = if (playbackState == Player.STATE_READY) null else it.errorMessage
+                    errorMessage = if (playbackState == Player.STATE_READY) null else it.errorMessage,
+                    isFailoverInProgress = if (playbackState == Player.STATE_READY) false else it.isFailoverInProgress
                 )
             }
 
-            if (playbackState == Player.STATE_READY && controller.playWhenReady) {
+            if (playbackState == Player.STATE_READY && controller.playWhenReady && !userExplicitlyPaused) {
                 onPlaybackConfirmedStarted()
                 attachEqualizerIfNeeded()
             }
@@ -216,7 +280,12 @@ class PlayAllPlaybackController(
                 controller.playbackState == Player.STATE_ENDED -> PlaybackStatus.ENDED
                 else -> PlaybackStatus.PAUSED
             }
-            _uiState.update { it.copy(status = newStatus) }
+            _uiState.update {
+                it.copy(
+                    status = newStatus,
+                    isFailoverInProgress = if (isPlaying) false else it.isFailoverInProgress
+                )
+            }
             if (isPlaying) {
                 onPlaybackConfirmedStarted()
             } else {
@@ -264,6 +333,21 @@ class PlayAllPlaybackController(
                 }
             }
         }
+        val tsMgr = PlaybackService.getOrCreateTimeShiftManager(context)
+        tsMgr.onEncryptionDetected = { reason ->
+            usingLocalTimeShiftForCurrentStream = false
+            _uiState.update {
+                it.copy(
+                    liveCapabilityMode = LiveCapabilityMode.LIVE_ONLY,
+                    liveWindowSeekable = false,
+                    timeShiftBypassReason = reason
+                )
+            }
+        }
+        tsMgr.onBufferLowSpace = { warning ->
+            _uiState.update { it.copy(timeShiftBypassReason = warning) }
+        }
+
         if (mediaController != null || controllerFuture != null) return
         val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val future = MediaController.Builder(context, sessionToken).buildAsync()
@@ -273,6 +357,13 @@ class PlayAllPlaybackController(
                 val controller = future.get()
                 mediaController = controller
                 controller.addListener(playerListener)
+                // Preserve existing playback / paused state without auto-resuming
+                if (controller.mediaItemCount > 0 && controller.playbackState == Player.STATE_READY) {
+                    val paused = userExplicitlyPaused || !controller.playWhenReady
+                    _uiState.update {
+                        it.copy(status = if (paused) PlaybackStatus.PAUSED else PlaybackStatus.PLAYING)
+                    }
+                }
                 startPositionPolling()
             }
         }, ContextCompat.getMainExecutor(context))
@@ -347,6 +438,14 @@ class PlayAllPlaybackController(
         }
     }
 
+    fun switchToPreviousChannel(): ChannelWithStreams? {
+        val prev = previousLiveChannel ?: return null
+        playLiveChannel(prev, bypassMeteredPrompt = true)
+        return prev
+    }
+
+    fun getCurrentLiveChannel(): ChannelWithStreams? = activeLiveChannel
+
     fun dismissMeteredPrompt() {
         _uiState.update { it.copy(pendingMeteredChannel = null) }
     }
@@ -357,10 +456,6 @@ class PlayAllPlaybackController(
         playLiveChannel(pending, bypassMeteredPrompt = true)
     }
 
-    /**
-     * Converts verified in-app football match streams (HLS, MPEG-DASH, iptv-org sports) into
-     * a unified live playback session reusing adaptive streaming, data-saver, and recovery.
-     */
     fun playMatchBroadcast(
         matchId: String,
         matchTitle: String,
@@ -396,7 +491,9 @@ class PlayAllPlaybackController(
                 qualityLabel = fmtLabel.ifBlank { ms.streamType },
                 isHls = ms.streamType.equals("HLS", true) || ms.streamType.equals("IPTV_ORG_SPORTS", true),
                 sourceNamespace = "match_broadcast",
-                priority = idx
+                priority = idx,
+                repoId = "match_broadcast",
+                sourceLabel = ms.providerName
             )
         }
         val wrapped = ChannelWithStreams(virtualChannel, virtualSources)
@@ -404,20 +501,49 @@ class PlayAllPlaybackController(
         return wrapped
     }
 
-    fun switchLiveSource(index: Int) {
+    fun switchLiveSource(index: Int, rememberChoice: Boolean = false) {
         val reqId = _uiState.value.requestId
         if (index !in activeLiveSources.indices || _uiState.value.activeKind != ActiveMediaKind.LIVE_TV) return
         retryJob?.cancel()
+        val chosen = activeLiveSources[index]
+        val ch = activeLiveChannel?.channel
+        if (ch != null) {
+            scope.launch {
+                iptvRepository.rememberPreferredEndpoint(ch, chosen, rememberChoice)
+                activeLiveChannel?.let {
+                    val refreshed = iptvRepository.getRankedEndpointsForChannel(it)
+                    if (refreshed.isNotEmpty()) {
+                        rankedLiveEndpoints = refreshed
+                        _uiState.update { st -> st.copy(rankedEndpoints = refreshed) }
+                    }
+                }
+            }
+        }
+        userExplicitlyPaused = false
         _uiState.update {
             it.copy(
                 status = PlaybackStatus.BUFFERING,
                 currentSourceIndex = index,
                 retryAttempt = 0,
+                isFailoverInProgress = false,
                 errorMessage = null,
-                diagnosticsSummary = "Switching to source ${index + 1}/${activeLiveSources.size}..."
+                diagnosticsSummary = "Switching to ${chosen.sourceLabel}..."
             )
         }
         playLiveSourceAt(reqId, index)
+    }
+
+    fun cancelFailover() {
+        retryJob?.cancel()
+        mediaController?.pause()
+        _uiState.update {
+            it.copy(
+                status = PlaybackStatus.ERROR,
+                isFailoverInProgress = false,
+                errorMessage = "Source failover cancelled.",
+                diagnosticsSummary = "Tap Retry or Change server"
+            )
+        }
     }
 
     fun openExternalBroadcastUrl(url: String): Boolean {
@@ -432,18 +558,37 @@ class PlayAllPlaybackController(
         }.getOrDefault(false)
     }
 
-    private fun startLiveChannelInternal(channelWithStreams: ChannelWithStreams) {
+    private suspend fun startLiveChannelInternal(channelWithStreams: ChannelWithStreams) {
         connect()
-        // If audio was playing, pause and snapshot its position; never auto-resume music when TV stops
         if (_uiState.value.activeKind == ActiveMediaKind.AUDIO) {
             snapshotAudioSession()
             mediaController?.pause()
         }
 
+        activeLiveChannel?.let { current ->
+            if (current.channel.channelKey != channelWithStreams.channel.channelKey &&
+                !current.channel.channelKey.startsWith("match_")
+            ) {
+                previousLiveChannel = current
+            }
+        }
+
         retryJob?.cancel()
+        userExplicitlyPaused = false
         val reqId = ++currentRequestId
-        val sources = channelWithStreams.streams
-            .sortedWith(compareByDescending<StreamSourceEntity> { it.url.startsWith("https://", true) }.thenBy { it.priority })
+        val ranked = runCatching { iptvRepository.getRankedEndpointsForChannel(channelWithStreams) }
+            .getOrDefault(emptyList())
+        val sources = if (ranked.isNotEmpty()) {
+            rankedLiveEndpoints = ranked
+            ranked.map { it.stream }
+        } else {
+            val sorted = channelWithStreams.streams
+                .sortedWith(compareByDescending<StreamSourceEntity> { it.url.startsWith("https://", true) }.thenBy { it.priority })
+            rankedLiveEndpoints = sorted.map {
+                RankedStreamEndpoint(it, 0.7, false, null, it.bandwidthHintKbps ?: 0, 0L)
+            }
+            sorted
+        }
 
         if (sources.isEmpty()) {
             _uiState.update {
@@ -466,7 +611,9 @@ class PlayAllPlaybackController(
         activeLiveChannel = channelWithStreams
         activeLiveSources = sources
         val sourceLabels = sources.mapIndexed { idx, s ->
-            s.qualityLabel?.takeIf { it.isNotBlank() } ?: "Source ${idx + 1}"
+            val q = s.qualityLabel?.takeIf { it.isNotBlank() }
+            val lbl = s.sourceLabel.takeIf { it.isNotBlank() }
+            listOfNotNull(lbl, q).joinToString(" • ").ifBlank { "Source ${idx + 1}" }
         }
 
         _uiState.update {
@@ -480,12 +627,21 @@ class PlayAllPlaybackController(
                 activeChannelKey = channelWithStreams.channel.channelKey,
                 activeMediaUri = null,
                 isLive = true,
+                liveCapabilityMode = LiveCapabilityMode.LIVE_ONLY,
                 isBehindLiveEdge = false,
+                liveEdgeLagSeconds = 0L,
+                liveWindowSeekable = false,
+                timeShiftBypassReason = null,
+                timeShiftBufferedSeconds = 0L,
                 currentPositionMs = 0L,
                 durationMs = 0L,
                 currentSourceIndex = 0,
                 totalSources = sources.size,
                 sourceLabels = sourceLabels,
+                rankedEndpoints = rankedLiveEndpoints,
+                isFailoverInProgress = false,
+                hasPreviousChannel = previousLiveChannel != null,
+                previousChannelName = previousLiveChannel?.channel?.name,
                 retryAttempt = 0,
                 errorMessage = null,
                 diagnosticsSummary = null,
@@ -507,20 +663,42 @@ class PlayAllPlaybackController(
             return
         }
 
-        val uri = Uri.parse(source.url)
+        val rawUrl = source.url
+        val uri = Uri.parse(rawUrl)
         val pathLast = uri.lastPathSegment.orEmpty().lowercase()
-        val isDash = source.url.contains(".mpd", ignoreCase = true) ||
+        val isDash = rawUrl.contains(".mpd", ignoreCase = true) ||
             pathLast.endsWith(".mpd") ||
             source.qualityLabel?.contains("MPEG_DASH", ignoreCase = true) == true ||
             source.qualityLabel?.contains("DASH", ignoreCase = true) == true
-        val needsExplicitHlsMime = !isDash && (
+        val isHls = !isDash && (
             source.isHls ||
                 pathLast.endsWith(".m3u8") ||
                 (!pathLast.endsWith(".mp4") && !pathLast.endsWith(".mp3") && !pathLast.endsWith(".ts"))
             )
 
+        val settingsWindow = _uiState.value.configuredTimeShiftSeconds
+        val tsMgr = PlaybackService.getOrCreateTimeShiftManager(context)
+        val effectivePlayUrl: String
+        if (isHls && settingsWindow > 0 && rawUrl.startsWith("http", ignoreCase = true)) {
+            effectivePlayUrl = tsMgr.startSession(
+                originalUrl = rawUrl,
+                windowSeconds = settingsWindow,
+                userAgent = source.userAgent,
+                httpReferrer = source.httpReferrer
+            )
+            usingLocalTimeShiftForCurrentStream = effectivePlayUrl != rawUrl
+        } else {
+            tsMgr.clearBuffer()
+            usingLocalTimeShiftForCurrentStream = false
+            effectivePlayUrl = rawUrl
+        }
+
+        endpointAttemptStartMs = System.currentTimeMillis()
+        endpointSuccessReportedForReq = -1L
+        endpointBufferEvents = 0
+
         val itemBuilder = MediaItem.Builder()
-            .setUri(uri)
+            .setUri(Uri.parse(effectivePlayUrl))
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(activeLiveChannel?.channel?.name)
@@ -529,15 +707,20 @@ class PlayAllPlaybackController(
             )
         when {
             isDash -> itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-            needsExplicitHlsMime -> itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            isHls -> itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
-        _uiState.update { it.copy(currentSourceIndex = sourceIndex) }
+        _uiState.update {
+            it.copy(
+                currentSourceIndex = sourceIndex,
+                timeShiftBypassReason = if (!isHls && settingsWindow > 0) "Non-HLS live stream • Live only" else null
+            )
+        }
         controller.repeatMode = Player.REPEAT_MODE_OFF
         controller.shuffleModeEnabled = false
         controller.setMediaItem(itemBuilder.build())
         controller.prepare()
-        controller.playWhenReady = true
+        controller.playWhenReady = !userExplicitlyPaused
     }
 
     fun playAudioQueue(
@@ -549,6 +732,9 @@ class PlayAllPlaybackController(
         if (tracks.isEmpty()) return
         connect()
         retryJob?.cancel()
+        PlaybackService.timeShiftManagerInstance?.clearBuffer()
+        usingLocalTimeShiftForCurrentStream = false
+        userExplicitlyPaused = !autoPlay
         val reqId = ++currentRequestId
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
         val firstTrack = tracks[safeIndex]
@@ -565,7 +751,9 @@ class PlayAllPlaybackController(
                 activeMediaUri = firstTrack.uri,
                 activeFolderName = firstTrack.folderName,
                 isLive = false,
+                liveCapabilityMode = LiveCapabilityMode.LIVE_ONLY,
                 isBehindLiveEdge = false,
+                liveWindowSeekable = true,
                 currentPositionMs = startPositionMs,
                 durationMs = firstTrack.durationMs,
                 queue = tracks,
@@ -645,6 +833,9 @@ class PlayAllPlaybackController(
     fun playVideo(video: VideoMediaItem, startPositionMs: Long = 0L) {
         connect()
         retryJob?.cancel()
+        PlaybackService.timeShiftManagerInstance?.clearBuffer()
+        usingLocalTimeShiftForCurrentStream = false
+        userExplicitlyPaused = false
         val reqId = ++currentRequestId
 
         _uiState.update {
@@ -659,7 +850,9 @@ class PlayAllPlaybackController(
                 activeMediaUri = video.uri,
                 activeFolderName = video.folderName,
                 isLive = false,
+                liveCapabilityMode = LiveCapabilityMode.LIVE_ONLY,
                 isBehindLiveEdge = false,
+                liveWindowSeekable = true,
                 currentPositionMs = startPositionMs,
                 durationMs = video.durationMs,
                 errorMessage = null,
@@ -686,8 +879,12 @@ class PlayAllPlaybackController(
     fun togglePlayPause() {
         val controller = mediaController ?: return
         if (controller.isPlaying || controller.playWhenReady) {
+            userExplicitlyPaused = true
             controller.pause()
+            _uiState.update { it.copy(status = PlaybackStatus.PAUSED) }
+            persistCurrentMediaPosition()
         } else {
+            userExplicitlyPaused = false
             if (controller.playbackState == Player.STATE_ENDED) {
                 controller.seekTo(0)
             }
@@ -696,7 +893,13 @@ class PlayAllPlaybackController(
     }
 
     fun pausePlayback() {
+        userExplicitlyPaused = true
         mediaController?.pause()
+        _uiState.update {
+            if (it.status == PlaybackStatus.PLAYING || it.status == PlaybackStatus.BUFFERING) {
+                it.copy(status = PlaybackStatus.PAUSED)
+            } else it
+        }
         persistCurrentMediaPosition()
     }
 
@@ -704,8 +907,12 @@ class PlayAllPlaybackController(
         retryJob?.cancel()
         persistCurrentMediaPosition()
         currentRequestId++
+        userExplicitlyPaused = false
         activeLiveChannel = null
         activeLiveSources = emptyList()
+        rankedLiveEndpoints = emptyList()
+        usingLocalTimeShiftForCurrentStream = false
+        PlaybackService.timeShiftManagerInstance?.clearBuffer()
         mediaController?.apply {
             stop()
             clearMediaItems()
@@ -715,7 +922,11 @@ class PlayAllPlaybackController(
                 requestId = currentRequestId,
                 equalizerPreset = it.equalizerPreset,
                 equalizerAvailable = it.equalizerAvailable,
-                dataSaverEnabled = it.dataSaverEnabled
+                dataSaverEnabled = it.dataSaverEnabled,
+                seekStepSeconds = it.seekStepSeconds,
+                configuredTimeShiftSeconds = it.configuredTimeShiftSeconds,
+                hasPreviousChannel = previousLiveChannel != null,
+                previousChannelName = previousLiveChannel?.channel?.name
             )
         }
     }
@@ -729,7 +940,30 @@ class PlayAllPlaybackController(
 
     fun seekRelative(deltaMs: Long) {
         val controller = mediaController ?: return
-        val target = (controller.currentPosition + deltaMs).coerceAtLeast(0L)
+        val st = _uiState.value
+        val maxBoundary = if (st.isLive) {
+            val win = Timeline.Window()
+            val liveEdge = if (!controller.currentTimeline.isEmpty) {
+                controller.currentTimeline.getWindow(controller.currentMediaItemIndex, win)
+                win.defaultPositionMs.takeIf { it > 0 && it != C.TIME_UNSET }
+                    ?: win.durationMs.takeIf { it > 0 && it != C.TIME_UNSET }
+                    ?: controller.duration.coerceAtLeast(0L)
+            } else {
+                controller.duration.coerceAtLeast(0L)
+            }
+            liveEdge
+        } else {
+            controller.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: st.durationMs
+        }
+
+        val target = computeClampedSeekTarget(
+            currentPosMs = controller.currentPosition.coerceAtLeast(0L),
+            deltaMs = deltaMs,
+            maxBoundaryMs = maxBoundary,
+            allowLiveSeek = st.liveCapabilityMode != LiveCapabilityMode.LIVE_ONLY && st.liveWindowSeekable,
+            isLive = st.isLive
+        ) ?: return
+
         seekTo(target)
     }
 
@@ -753,8 +987,10 @@ class PlayAllPlaybackController(
         val controller = mediaController ?: return
         if (_uiState.value.isLive) {
             controller.seekToDefaultPosition()
-            controller.play()
-            _uiState.update { it.copy(isBehindLiveEdge = false) }
+            if (!userExplicitlyPaused) {
+                controller.play()
+            }
+            _uiState.update { it.copy(isBehindLiveEdge = false, liveEdgeLagSeconds = 0L) }
         }
     }
 
@@ -809,6 +1045,17 @@ class PlayAllPlaybackController(
             .build()
         controller.trackSelectionParameters = params
     }
+
+    fun clearTimeShiftCache(): Long {
+        val mgr = PlaybackService.timeShiftManagerInstance ?: return 0L
+        val before = mgr.currentCacheBytes()
+        mgr.clearBuffer()
+        _uiState.update { it.copy(timeShiftBufferedSeconds = 0L) }
+        return before
+    }
+
+    fun getTimeShiftCacheBytes(): Long =
+        PlaybackService.timeShiftManagerInstance?.currentCacheBytes() ?: 0L
 
     fun setSleepTimerMinutes(minutes: Int) {
         sleepTimerJob?.cancel()
@@ -876,11 +1123,27 @@ class PlayAllPlaybackController(
     private fun handlePlayerError(error: PlaybackException) {
         val st = _uiState.value
         val reqId = st.requestId
+        val controller = mediaController
         if (st.activeKind == ActiveMediaKind.LIVE_TV) {
+            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && controller != null) {
+                controller.seekToDefaultPosition()
+                controller.prepare()
+                controller.playWhenReady = !userExplicitlyPaused
+                _uiState.update {
+                    it.copy(
+                        isBehindLiveEdge = false,
+                        liveEdgeLagSeconds = 0L,
+                        diagnosticsSummary = "Returned to live edge"
+                    )
+                }
+                return
+            }
+
             if (!isNetworkConnected()) {
                 _uiState.update {
                     it.copy(
                         status = PlaybackStatus.ERROR,
+                        isFailoverInProgress = false,
                         errorMessage = "Connection lost. Playback paused offline.",
                         diagnosticsSummary = "Offline (${error.errorCodeName})"
                     )
@@ -888,31 +1151,49 @@ class PlayAllPlaybackController(
                 return
             }
 
-            // Transient retry (max 2) then fallback to next published stream source
+            val failingSource = activeLiveSources.getOrNull(st.currentSourceIndex)
+            val failingChannel = activeLiveChannel?.channel
+            if (failingSource != null && failingChannel != null && !failingChannel.channelKey.startsWith("match_")) {
+                scope.launch {
+                    iptvRepository.recordEndpointOutcome(
+                        channel = failingChannel,
+                        stream = failingSource,
+                        succeeded = false,
+                        bufferEventsDelta = endpointBufferEvents
+                    )
+                }
+            }
+
+            // Jittered transient retry then automatic failover to next weighted backup endpoint
             retryJob?.cancel()
             retryJob = scope.launch {
                 if (st.retryAttempt < 2) {
                     val nextAttempt = st.retryAttempt + 1
+                    val jitter = Random.nextLong(350L)
+                    val waitMs = (if (nextAttempt == 1) 700L else 1350L) + jitter
                     _uiState.update {
                         it.copy(
                             status = PlaybackStatus.BUFFERING,
                             retryAttempt = nextAttempt,
+                            isFailoverInProgress = true,
                             diagnosticsSummary = "Reconnecting ($nextAttempt/2)..."
                         )
                     }
-                    delay(if (nextAttempt == 1) 600L else 1400L)
+                    delay(waitMs)
                     if (reqId == currentRequestId) {
                         playLiveSourceAt(reqId, st.currentSourceIndex)
                     }
                 } else {
                     val nextSourceIdx = st.currentSourceIndex + 1
                     if (nextSourceIdx < activeLiveSources.size) {
+                        val nextLabel = activeLiveSources[nextSourceIdx].sourceLabel
                         _uiState.update {
                             it.copy(
                                 status = PlaybackStatus.BUFFERING,
                                 currentSourceIndex = nextSourceIdx,
                                 retryAttempt = 0,
-                                diagnosticsSummary = "Trying backup source ${nextSourceIdx + 1}/${activeLiveSources.size}"
+                                isFailoverInProgress = true,
+                                diagnosticsSummary = "Trying another source (${nextSourceIdx + 1}/${activeLiveSources.size} • $nextLabel)..."
                             )
                         }
                         playLiveSourceAt(reqId, nextSourceIdx)
@@ -920,8 +1201,9 @@ class PlayAllPlaybackController(
                         _uiState.update {
                             it.copy(
                                 status = PlaybackStatus.ERROR,
+                                isFailoverInProgress = false,
                                 errorMessage = classifyPlaybackError(error),
-                                diagnosticsSummary = "Source unavailable (${error.errorCodeName})"
+                                diagnosticsSummary = "All ${activeLiveSources.size} source(s) unavailable (${error.errorCodeName})"
                             )
                         }
                     }
@@ -948,21 +1230,44 @@ class PlayAllPlaybackController(
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ->
                 "Stream format is not supported on this device."
-            else -> "Unable to play this station right now. Try another station."
+            else -> "Unable to play this station right now. Try Change server or Next station."
         }
     }
 
     private fun onPlaybackConfirmedStarted() {
         val st = _uiState.value
+        val activeIdx = st.currentSourceIndex
+        val activeSrc = activeLiveSources.getOrNull(activeIdx)
+        val ch = activeLiveChannel?.channel
+        if (st.activeKind == ActiveMediaKind.LIVE_TV &&
+            activeSrc != null &&
+            ch != null &&
+            endpointSuccessReportedForReq != (st.requestId * 100L + activeIdx) &&
+            !ch.channelKey.startsWith("match_")
+        ) {
+            endpointSuccessReportedForReq = st.requestId * 100L + activeIdx
+            val startup = (System.currentTimeMillis() - endpointAttemptStartMs).coerceAtLeast(100L)
+            val kbps = st.videoQualities.firstOrNull { it.isSelected }?.bitrateBps?.div(1000)
+                ?: st.videoQualities.maxOfOrNull { it.bitrateBps }?.div(1000)
+                ?: 0
+            scope.launch {
+                iptvRepository.recordEndpointOutcome(
+                    channel = ch,
+                    stream = activeSrc,
+                    succeeded = true,
+                    startupMs = startup,
+                    bufferEventsDelta = endpointBufferEvents,
+                    bitrateKbps = kbps
+                )
+            }
+        }
+
         if (historyRecordedForRequestId == st.requestId) return
         historyRecordedForRequestId = st.requestId
-        if (st.activeKind == ActiveMediaKind.LIVE_TV) {
-            val ch = activeLiveChannel?.channel ?: return
-            if (!ch.channelKey.startsWith("match_")) {
-                scope.launch {
-                    iptvRepository.recordWatchHistory(ch)
-                    settingsRepository.setLastLiveChannelKey(ch.channelKey)
-                }
+        if (st.activeKind == ActiveMediaKind.LIVE_TV && ch != null && !ch.channelKey.startsWith("match_")) {
+            scope.launch {
+                iptvRepository.recordWatchHistory(ch)
+                settingsRepository.setLastLiveChannelKey(ch.channelKey)
             }
         }
     }
@@ -1012,7 +1317,7 @@ class PlayAllPlaybackController(
                 val selected = group.isTrackSelected(tIdx)
                 when (group.type) {
                     C.TRACK_TYPE_AUDIO -> {
-                        val lang = fmt.language?.uppercase() ?: "Audio ${audio.size + 1}"
+                        val lang = fmt.language?.uppercase() ?: fmt.label ?: "Audio ${audio.size + 1}"
                         audio.add(TrackChoice(gIdx, tIdx, lang, selected))
                     }
                     C.TRACK_TYPE_TEXT -> {
@@ -1063,19 +1368,63 @@ class PlayAllPlaybackController(
     private fun startPositionPolling() {
         positionJob?.cancel()
         positionJob = scope.launch {
+            val win = Timeline.Window()
             while (isActive) {
                 val controller = mediaController
                 val st = _uiState.value
-                if (controller != null && (st.status == PlaybackStatus.PLAYING || st.status == PlaybackStatus.BUFFERING || st.status == PlaybackStatus.PAUSED)) {
+                if (controller != null &&
+                    (st.status == PlaybackStatus.PLAYING || st.status == PlaybackStatus.BUFFERING || st.status == PlaybackStatus.PAUSED)
+                ) {
                     val pos = controller.currentPosition.coerceAtLeast(0L)
                     val dur = controller.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: st.durationMs
-                    val behindEdge = st.isLive && dur > 0L && (dur - pos) > 25_000L
-                    if (pos != st.currentPositionMs || dur != st.durationMs || behindEdge != st.isBehindLiveEdge) {
+                    val tsMgr = PlaybackService.timeShiftManagerInstance
+                    val localTsActive = usingLocalTimeShiftForCurrentStream && (tsMgr?.isActiveAndBuffered() == true)
+                    val localBufferedSec = if (localTsActive) tsMgr?.currentBufferedSeconds()?.toLong() ?: 0L else 0L
+
+                    var capMode = st.liveCapabilityMode
+                    var seekableWindow = st.liveWindowSeekable
+                    var lagSec = st.liveEdgeLagSeconds
+                    var behindEdge = st.isBehindLiveEdge
+
+                    if (st.isLive) {
+                        val timeline = controller.currentTimeline
+                        val windowDurMs = if (!timeline.isEmpty) {
+                            timeline.getWindow(controller.currentMediaItemIndex, win)
+                            win.durationMs.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+                        } else 0L
+                        val edgePosMs = if (!timeline.isEmpty) {
+                            win.defaultPositionMs.takeIf { it > 0 && it != C.TIME_UNSET } ?: windowDurMs
+                        } else dur
+
+                        val playerSeekable = controller.isCurrentMediaItemSeekable && windowDurMs > 12_000L
+                        capMode = when {
+                            localTsActive && (playerSeekable || localBufferedSec > 10L) -> LiveCapabilityMode.LOCAL_TIMESHIFT
+                            playerSeekable -> LiveCapabilityMode.PROVIDER_DVR
+                            else -> LiveCapabilityMode.LIVE_ONLY
+                        }
+                        seekableWindow = capMode != LiveCapabilityMode.LIVE_ONLY
+                        val lagMs = if (seekableWindow && edgePosMs > 0L) (edgePosMs - pos).coerceAtLeast(0L) else 0L
+                        lagSec = lagMs / 1000L
+                        behindEdge = seekableWindow && (lagSec >= 12L || (st.status == PlaybackStatus.PAUSED && lagSec >= 2L))
+                    }
+
+                    if (pos != st.currentPositionMs ||
+                        dur != st.durationMs ||
+                        behindEdge != st.isBehindLiveEdge ||
+                        lagSec != st.liveEdgeLagSeconds ||
+                        capMode != st.liveCapabilityMode ||
+                        seekableWindow != st.liveWindowSeekable ||
+                        localBufferedSec != st.timeShiftBufferedSeconds
+                    ) {
                         _uiState.update {
                             it.copy(
                                 currentPositionMs = pos,
                                 durationMs = dur,
-                                isBehindLiveEdge = behindEdge
+                                isBehindLiveEdge = behindEdge,
+                                liveEdgeLagSeconds = lagSec,
+                                liveCapabilityMode = capMode,
+                                liveWindowSeekable = seekableWindow,
+                                timeShiftBufferedSeconds = localBufferedSec
                             )
                         }
                     }

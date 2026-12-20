@@ -18,6 +18,7 @@ object MatchReminderScheduler {
     const val EXTRA_MATCH_ID = "extra_match_id"
     const val EXTRA_MATCH_TITLE = "extra_match_title"
     const val EXTRA_COMP_NAME = "extra_comp_name"
+    const val EXTRA_MINUTES_BEFORE = "extra_minutes_before"
 
     fun ensureNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -44,7 +45,8 @@ object MatchReminderScheduler {
         minutesBefore: Int = 15
     ): Long {
         ensureNotificationChannel(context)
-        val notifyAt = (kickoffEpochMs - minutesBefore * 60_000L)
+        val safeMinutes = minutesBefore.coerceIn(0, 120)
+        val notifyAt = (kickoffEpochMs - safeMinutes * 60_000L)
             .coerceAtLeast(System.currentTimeMillis() + 5_000L)
 
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -52,6 +54,7 @@ object MatchReminderScheduler {
             putExtra(EXTRA_MATCH_ID, matchId)
             putExtra(EXTRA_MATCH_TITLE, matchTitle)
             putExtra(EXTRA_COMP_NAME, competitionName)
+            putExtra(EXTRA_MINUTES_BEFORE, safeMinutes)
         }
         val pending = PendingIntent.getBroadcast(
             context,
@@ -85,6 +88,8 @@ class MatchReminderReceiver : BroadcastReceiver() {
         val matchId = intent.getStringExtra(MatchReminderScheduler.EXTRA_MATCH_ID) ?: return
         val title = intent.getStringExtra(MatchReminderScheduler.EXTRA_MATCH_TITLE) ?: "Match starting soon"
         val comp = intent.getStringExtra(MatchReminderScheduler.EXTRA_COMP_NAME) ?: "PlayAll Football"
+        val minsBefore = intent.getIntExtra(MatchReminderScheduler.EXTRA_MINUTES_BEFORE, 15)
+        val timeText = if (minsBefore <= 0) "Kickoff starting now" else "Kickoff in $minsBefore minutes"
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -99,7 +104,7 @@ class MatchReminderReceiver : BroadcastReceiver() {
         val notif = NotificationCompat.Builder(context, MatchReminderScheduler.CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
-            .setContentText("$comp • Kickoff in 15 minutes")
+            .setContentText("$comp • $timeText")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(openPending)

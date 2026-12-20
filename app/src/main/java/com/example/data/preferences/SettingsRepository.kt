@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.NowPlayingLayout
@@ -33,7 +34,11 @@ data class UserSettings(
     val musicSortOrder: String = "TITLE_ASC",
     val lastAudioUri: String? = null,
     val lastAudioPositionMs: Long = 0L,
-    val hasPromptedAudioPermission: Boolean = false
+    val hasPromptedAudioPermission: Boolean = false,
+    val seekStepSeconds: Int = 10,
+    val timeShiftSeconds: Int = 0,
+    val preferredFootballTimezone: String = "DEVICE",
+    val reminderOffsetMinutes: Int = 15
 )
 
 class SettingsRepository(private val context: Context) {
@@ -56,6 +61,10 @@ class SettingsRepository(private val context: Context) {
         val LAST_AUDIO_URI = stringPreferencesKey("last_audio_uri")
         val LAST_AUDIO_POS_MS = stringPreferencesKey("last_audio_pos_ms")
         val HAS_PROMPTED_AUDIO_PERMISSION = booleanPreferencesKey("has_prompted_audio_permission")
+        val SEEK_STEP_SECONDS = intPreferencesKey("seek_step_seconds")
+        val TIME_SHIFT_SECONDS = intPreferencesKey("time_shift_seconds")
+        val FOOTBALL_TIMEZONE = stringPreferencesKey("football_timezone")
+        val REMINDER_OFFSET_MINUTES = intPreferencesKey("reminder_offset_minutes")
     }
 
     val settingsFlow: Flow<UserSettings> = context.playAllDataStore.data.map { prefs ->
@@ -96,7 +105,17 @@ class SettingsRepository(private val context: Context) {
             musicSortOrder = prefs[Keys.MUSIC_SORT_ORDER] ?: "TITLE_ASC",
             lastAudioUri = prefs[Keys.LAST_AUDIO_URI],
             lastAudioPositionMs = prefs[Keys.LAST_AUDIO_POS_MS]?.toLongOrNull() ?: 0L,
-            hasPromptedAudioPermission = prefs[Keys.HAS_PROMPTED_AUDIO_PERMISSION] ?: false
+            hasPromptedAudioPermission = prefs[Keys.HAS_PROMPTED_AUDIO_PERMISSION] ?: false,
+            seekStepSeconds = (prefs[Keys.SEEK_STEP_SECONDS] ?: 10).let {
+                if (it in listOf(5, 10, 15, 30)) it else 10
+            },
+            timeShiftSeconds = (prefs[Keys.TIME_SHIFT_SECONDS] ?: 0).let {
+                if (it in listOf(0, 30, 60, 300, 600, 900, 1800, 3600)) it else 0
+            },
+            preferredFootballTimezone = prefs[Keys.FOOTBALL_TIMEZONE] ?: "DEVICE",
+            reminderOffsetMinutes = (prefs[Keys.REMINDER_OFFSET_MINUTES] ?: 15).let {
+                if (it in listOf(0, 5, 10, 15, 30)) it else 15
+            }
         )
     }
 
@@ -164,6 +183,25 @@ class SettingsRepository(private val context: Context) {
             if (uri == null) it.remove(Keys.LAST_AUDIO_URI) else it[Keys.LAST_AUDIO_URI] = uri
             it[Keys.LAST_AUDIO_POS_MS] = positionMs.coerceAtLeast(0L).toString()
         }
+    }
+
+    suspend fun setSeekStepSeconds(seconds: Int) {
+        val valid = if (seconds in listOf(5, 10, 15, 30)) seconds else 10
+        context.playAllDataStore.edit { it[Keys.SEEK_STEP_SECONDS] = valid }
+    }
+
+    suspend fun setTimeShiftSeconds(seconds: Int) {
+        val valid = if (seconds in listOf(0, 30, 60, 300, 600, 900, 1800, 3600)) seconds else 0
+        context.playAllDataStore.edit { it[Keys.TIME_SHIFT_SECONDS] = valid }
+    }
+
+    suspend fun setPreferredFootballTimezone(tzId: String) {
+        context.playAllDataStore.edit { it[Keys.FOOTBALL_TIMEZONE] = tzId }
+    }
+
+    suspend fun setReminderOffsetMinutes(minutes: Int) {
+        val valid = if (minutes in listOf(0, 5, 10, 15, 30)) minutes else 15
+        context.playAllDataStore.edit { it[Keys.REMINDER_OFFSET_MINUTES] = valid }
     }
 
     suspend fun setPrivateVaultPin(pin: String) {

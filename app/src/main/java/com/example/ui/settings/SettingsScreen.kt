@@ -11,6 +11,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,12 +26,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tv
@@ -39,6 +41,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,7 +52,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,6 +77,7 @@ import com.example.data.iptv.SyncOutcome
 import com.example.data.media.LocalMediaRepository
 import com.example.data.preferences.SettingsRepository
 import com.example.data.preferences.UserSettings
+import com.example.playback.PlayAllPlaybackController
 import com.example.ui.components.PlayAllCard
 import com.example.ui.theme.LocalPlayAllTokens
 import com.example.ui.theme.NowPlayingLayout
@@ -80,12 +86,14 @@ import com.example.ui.theme.PlayAllLime
 import com.example.ui.theme.PlayAllThemeMode
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: UserSettings,
     settingsRepository: SettingsRepository,
     iptvRepository: IptvDirectoryRepository,
     localMediaRepository: LocalMediaRepository,
+    playbackController: PlayAllPlaybackController? = null,
     bottomContentPadding: Dp
 ) {
     val tokens = LocalPlayAllTokens.current
@@ -93,6 +101,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     val syncState by iptvRepository.observeSyncState().collectAsStateWithLifecycle(initialValue = null)
+    val sourceConfigs by iptvRepository.observeSourceConfigs().collectAsStateWithLifecycle(initialValue = emptyList())
     val userPlaylists by iptvRepository.observeUserPlaylists().collectAsStateWithLifecycle(initialValue = emptyList())
     val xmltvSources by iptvRepository.observeXmltvSources().collectAsStateWithLifecycle(initialValue = emptyList())
 
@@ -103,6 +112,12 @@ fun SettingsScreen(
     var customName by remember { mutableStateOf("") }
     var customUrl by remember { mutableStateOf("") }
     var confirmAction by remember { mutableStateOf<ConfirmActionType?>(null) }
+    var tsCacheBytes by remember { mutableLongStateOf(playbackController?.getTimeShiftCacheBytes() ?: 0L) }
+
+    LaunchedEffect(Unit) {
+        iptvRepository.ensureDefaultSourcesSeeded()
+        tsCacheBytes = playbackController?.getTimeShiftCacheBytes() ?: 0L
+    }
 
     val m3uFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -171,9 +186,7 @@ fun SettingsScreen(
                                     width = if (selected) 1.5.dp else 0.75.dp,
                                     color = if (selected) tokens.selectionAccent else tokens.glassHighlightBorder.copy(alpha = 0.35f)
                                 ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("theme_option_${mode.name}")
+                                modifier = Modifier.fillMaxWidth().testTag("theme_option_${mode.name}")
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -219,17 +232,17 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Playback & Live TV Network Preferences
+            // 2. Playback, Seek Step & Live TV TimeShift
             item {
-                SectionHeading("Live TV & Playback", Icons.Filled.Tv)
+                SectionHeading("Live TV, Seek & TimeShift", Icons.Filled.Tv)
                 PlayAllCard {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable { showCountryMenu = true }
-                                    .padding(vertical = 8.dp),
+                                    .padding(vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -257,6 +270,76 @@ fun SettingsScreen(
                             }
                         }
 
+                        Text("Double-Tap & Button Seek Step", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(5, 10, 15, 30).forEach { sec ->
+                                FilterChip(
+                                    selected = settings.seekStepSeconds == sec,
+                                    onClick = { scope.launch { settingsRepository.setSeekStepSeconds(sec) } },
+                                    label = { Text("${sec}s") },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = tokens.playAccent,
+                                        selectedLabelColor = tokens.onPlayAccent
+                                    ),
+                                    modifier = Modifier.testTag("settings_seek_${sec}s")
+                                )
+                            }
+                        }
+
+                        Text("Live TV TimeShift Rolling Buffer", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                        Text(
+                            "Opt-in app-private rolling rewind buffer for clear, unprotected HLS streams. Encrypted streams stay Live only.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.textSecondary
+                        )
+                        val tsOptions = listOf(
+                            0 to "Off",
+                            30 to "30s",
+                            60 to "1m",
+                            300 to "5m",
+                            600 to "10m",
+                            900 to "15m",
+                            1800 to "30m",
+                            3600 to "60m"
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            tsOptions.forEach { (sec, lbl) ->
+                                FilterChip(
+                                    selected = settings.timeShiftSeconds == sec,
+                                    onClick = { scope.launch { settingsRepository.setTimeShiftSeconds(sec) } },
+                                    label = { Text(lbl) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = tokens.selectionAccent,
+                                        selectedLabelColor = tokens.onSelectionAccent
+                                    ),
+                                    modifier = Modifier.testTag("settings_timeshift_${sec}s")
+                                )
+                            }
+                        }
+                        if (settings.timeShiftSeconds > 0 || tsCacheBytes > 0L) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Rolling cache: ${String.format("%.1f", tsCacheBytes / (1024f * 1024f))} MB",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.textSecondary
+                                )
+                                TextButton(onClick = {
+                                    playbackController?.clearTimeShiftCache()
+                                    tsCacheBytes = 0L
+                                    statusBanner = "TimeShift rolling buffer cleared."
+                                }) {
+                                    Text("Clear Buffer", color = tokens.playAccent)
+                                }
+                            }
+                        }
+
                         SettingsSwitchRow(
                             title = "Wi-Fi-Only Live TV",
                             subtitle = "Block live streaming on metered cellular networks",
@@ -279,15 +362,61 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Directory, Custom M3U & XMLTV Guide
+            // 3. Multi-Source IPTV Directories, Custom M3U & XMLTV Guide
             item {
-                SectionHeading("Directory, Playlists & TV Guide", Icons.Filled.PlaylistAdd)
+                SectionHeading("Directory Sources, Playlists & TV Guide", Icons.AutoMirrored.Filled.PlaylistAdd)
                 PlayAllCard {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val lastSyncText = syncState?.takeIf { it.lastSuccessAt > 0L }?.let {
-                            "Last sync: ${DateUtils.getRelativeTimeSpanString(it.lastSuccessAt)} (${it.channelCount} stations)"
-                        } ?: "Built-in directory: https://iptv-org.github.io/iptv/index.m3u"
+                            "Primary sync: ${DateUtils.getRelativeTimeSpanString(it.lastSuccessAt)} (${it.channelCount} stations)"
+                        } ?: "Multi-source public IPTV directory + iptv-org JSON enrichment"
                         Text(lastSyncText, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+
+                        sourceConfigs.forEach { src ->
+                            Surface(
+                                color = tokens.elevatedSurface,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(src.displayName, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                                        val ageText = if (src.lastSuccessAt > 0L) {
+                                            "${src.lastGoodCount} stations • ${DateUtils.getRelativeTimeSpanString(src.lastSuccessAt)}"
+                                        } else {
+                                            "Pending sync • ${src.refreshIntervalHours}h refresh"
+                                        }
+                                        Text(ageText, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                                        src.lastError?.let { err ->
+                                            Text(err, style = MaterialTheme.typography.labelSmall, color = tokens.liveBadge)
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            scope.launch {
+                                                val res = iptvRepository.refreshSourceById(src.sourceId)
+                                                statusBanner = when (res) {
+                                                    is SyncOutcome.Success -> "Updated ${src.displayName} (${res.channelCount} stations)."
+                                                    is SyncOutcome.Error -> "${src.displayName}: ${res.message}"
+                                                }
+                                            }
+                                        },
+                                        enabled = src.isEnabled
+                                    ) {
+                                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh ${src.displayName}", tint = tokens.playAccent)
+                                    }
+                                    Switch(
+                                        checked = src.isEnabled,
+                                        onCheckedChange = { enabled ->
+                                            scope.launch { iptvRepository.setSourceEnabled(src.sourceId, enabled) }
+                                        }
+                                    )
+                                }
+                            }
+                        }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
@@ -295,7 +424,7 @@ fun SettingsScreen(
                                     scope.launch {
                                         val res = iptvRepository.refreshBuiltinIfNeeded(force = true)
                                         statusBanner = when (res) {
-                                            is SyncOutcome.Success -> "Directory updated (${res.channelCount} stations)."
+                                            is SyncOutcome.Success -> "Directories updated (${res.channelCount} stations)."
                                             is SyncOutcome.Error -> res.message
                                         }
                                     }
@@ -304,9 +433,9 @@ fun SettingsScreen(
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Refresh Directory")
+                                Text("Refresh All")
                             }
-                            OutlinedButton(onClick = { localMediaRepository.let { scope.launch { it.scanAudioLibrary(); statusBanner = "Audio rescan completed." } } }) {
+                            OutlinedButton(onClick = { scope.launch { localMediaRepository.scanAudioLibrary(); statusBanner = "Audio rescan completed." } }) {
                                 Text("Rescan Music")
                             }
                         }
@@ -353,7 +482,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Storage & Privacy Controls (separate destructive actions with confirmations)
+            // 4. Storage & Privacy Controls
             item {
                 SectionHeading("Storage & Privacy", Icons.Filled.DeleteOutline)
                 PlayAllCard {
@@ -420,7 +549,7 @@ fun SettingsScreen(
                                 context.startActivity(intent)
                             }
                         ) {
-                            Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("iptv-org Directory Source (GitHub)", color = tokens.selectionAccent)
                         }

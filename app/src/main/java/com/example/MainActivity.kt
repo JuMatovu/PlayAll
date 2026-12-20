@@ -445,6 +445,7 @@ private fun PlayAllAppShell(
                             settingsRepository = app.settingsRepository,
                             iptvRepository = app.iptvRepository,
                             localMediaRepository = app.localMediaRepository,
+                            playbackController = app.playbackController,
                             bottomContentPadding = if (useNavigationRail) miniPlayerBottomReserve else 12.dp
                         )
                     }

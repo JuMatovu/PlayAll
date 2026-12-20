@@ -39,10 +39,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -58,14 +61,17 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -76,6 +82,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -558,6 +566,13 @@ private fun VideoCardRow(
     }
 }
 
+private enum class VideoAspectMode(val label: String, val resizeMode: Int) {
+    FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    FILL("Fill", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    ORIGINAL("Original", AspectRatioFrameLayout.RESIZE_MODE_FILL)
+}
+
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @OptIn(UnstableApi::class)
 @Composable
 fun LocalVideoPlayerScreen(
@@ -574,12 +589,17 @@ fun LocalVideoPlayerScreen(
 
     var showControls by remember { mutableStateOf(true) }
     var isScreenLocked by remember { mutableStateOf(false) }
-    var fillMode by remember { mutableStateOf(false) }
+    var aspectMode by remember { mutableStateOf(VideoAspectMode.FIT) }
     var isLandscape by remember { mutableStateOf(false) }
+    var showAudioTrackSheet by remember { mutableStateOf(false) }
     var brightnessLevel by remember { mutableFloatStateOf(activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: 0.5f) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var hudGeneration by remember { mutableIntStateOf(0) }
+    var seekAccumSec by remember { mutableIntStateOf(0) }
+    var lastDoubleTapAtMs by remember { mutableLongStateOf(0L) }
 
-    // Restore original window brightness and orientation on exit
+    val seekStepSec = playbackState.seekStepSeconds.coerceIn(5, 30)
+
     DisposableEffect(Unit) {
         val originalBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
         onDispose {
@@ -600,19 +620,29 @@ fun LocalVideoPlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, playbackState.status) {
-        if (showControls && playbackState.status == PlaybackStatus.PLAYING) {
+    LaunchedEffect(showControls, playbackState.status, showAudioTrackSheet) {
+        if (showControls && playbackState.status == PlaybackStatus.PLAYING && !showAudioTrackSheet) {
             delay(4000L)
             showControls = false
         }
     }
 
+    LaunchedEffect(hudGeneration) {
+        if (gestureHudText != null) {
+            delay(1300L)
+            gestureHudText = null
+            seekAccumSec = 0
+        }
+    }
+
     BackHandler(enabled = true) {
-        if (isScreenLocked) {
-            isScreenLocked = false
-        } else {
-            playbackController.pausePlayback()
-            onClose()
+        when {
+            showAudioTrackSheet -> showAudioTrackSheet = false
+            isScreenLocked -> isScreenLocked = false
+            else -> {
+                playbackController.pausePlayback()
+                onClose()
+            }
         }
     }
 
@@ -622,17 +652,32 @@ fun LocalVideoPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(isScreenLocked) {
+            .pointerInput(isScreenLocked, seekStepSec) {
                 detectTapGestures(
                     onTap = { showControls = !showControls },
                     onDoubleTap = { offset ->
                         if (!isScreenLocked) {
-                            if (offset.x < size.width / 2f) {
-                                playbackController.seekRelative(-10_000L)
-                                gestureHudText = "-10s"
-                            } else {
-                                playbackController.seekRelative(10_000L)
-                                gestureHudText = "+10s"
+                            val third = size.width / 3f
+                            val nowMs = System.currentTimeMillis()
+                            val withinBurst = (nowMs - lastDoubleTapAtMs) < 1200L
+                            lastDoubleTapAtMs = nowMs
+
+                            when {
+                                offset.x < third -> {
+                                    seekAccumSec = if (withinBurst && seekAccumSec < 0) seekAccumSec - seekStepSec else -seekStepSec
+                                    playbackController.seekRelative(-seekStepSec * 1000L)
+                                    gestureHudText = "${seekAccumSec}s"
+                                    hudGeneration++
+                                }
+                                offset.x > third * 2f -> {
+                                    seekAccumSec = if (withinBurst && seekAccumSec > 0) seekAccumSec + seekStepSec else seekStepSec
+                                    playbackController.seekRelative(seekStepSec * 1000L)
+                                    gestureHudText = "+${seekAccumSec}s"
+                                    hudGeneration++
+                                }
+                                else -> {
+                                    playbackController.togglePlayPause()
+                                }
                             }
                         }
                     }
@@ -645,7 +690,6 @@ fun LocalVideoPlayerScreen(
                             change.consume()
                             val delta = -dragAmount / size.height.toFloat()
                             if (change.position.x < size.width / 2f) {
-                                // Left half: brightness
                                 brightnessLevel = (brightnessLevel + delta * 1.4f).coerceIn(0.05f, 1.0f)
                                 activity?.window?.let { win ->
                                     val lp = win.attributes
@@ -653,8 +697,8 @@ fun LocalVideoPlayerScreen(
                                     win.attributes = lp
                                 }
                                 gestureHudText = "Brightness ${(brightnessLevel * 100).toInt()}%"
+                                hudGeneration++
                             } else if (audioManager != null) {
-                                // Right half: volume
                                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                                 val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                                 val step = if (dragAmount < 0) 1 else -1
@@ -662,10 +706,10 @@ fun LocalVideoPlayerScreen(
                                     val target = (curVol + step).coerceIn(0, maxVol)
                                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
                                     gestureHudText = "Volume ${(target * 100) / maxVol}%"
+                                    hudGeneration++
                                 }
                             }
-                        },
-                        onDragEnd = { gestureHudText = null }
+                        }
                     )
                 }
             }
@@ -680,7 +724,7 @@ fun LocalVideoPlayerScreen(
                     }
                 },
                 update = { pv ->
-                    pv.resizeMode = if (fillMode) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    pv.resizeMode = aspectMode.resizeMode
                     if (pv.player !== player) pv.player = player
                 },
                 modifier = Modifier.fillMaxSize()
@@ -755,8 +799,16 @@ fun LocalVideoPlayerScreen(
                             }) {
                                 Text("${playbackState.playbackSpeed}x", style = MaterialTheme.typography.labelLarge, color = tokens.playAccent)
                             }
-                            IconButton(onClick = { fillMode = !fillMode }) {
-                                Icon(Icons.Filled.AspectRatio, contentDescription = "Fit or Fill", tint = Color.White)
+                            IconButton(onClick = {
+                                aspectMode = when (aspectMode) {
+                                    VideoAspectMode.FIT -> VideoAspectMode.FILL
+                                    VideoAspectMode.FILL -> VideoAspectMode.ORIGINAL
+                                    VideoAspectMode.ORIGINAL -> VideoAspectMode.FIT
+                                }
+                                gestureHudText = "Aspect: ${aspectMode.label}"
+                                hudGeneration++
+                            }) {
+                                Icon(Icons.Filled.AspectRatio, contentDescription = "Aspect ratio (${aspectMode.label})", tint = Color.White)
                             }
                             IconButton(onClick = { isLandscape = !isLandscape }) {
                                 Icon(Icons.Filled.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
@@ -770,27 +822,71 @@ fun LocalVideoPlayerScreen(
                         }
                     }
 
-                    // Center Play/Pause
-                    Surface(
-                        onClick = { playbackController.togglePlayPause() },
-                        shape = CircleShape,
-                        color = tokens.playAccent,
-                        modifier = Modifier
-                            .size(64.dp)
-                            .align(Alignment.Center)
+                    // Center Transport: [-Xs]  [Play/Pause]  [+Xs]
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(22.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            val playing = playbackState.status == PlaybackStatus.PLAYING
-                            Icon(
-                                imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (playing) "Pause" else "Play",
-                                tint = tokens.onPlayAccent,
-                                modifier = Modifier.size(34.dp)
-                            )
+                        Surface(
+                            onClick = {
+                                playbackController.seekRelative(-seekStepSec * 1000L)
+                                gestureHudText = "-${seekStepSec}s"
+                                hudGeneration++
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0x99000000),
+                            modifier = Modifier.testTag("video_player_seek_back")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.FastRewind, contentDescription = "Rewind $seekStepSec seconds", tint = Color.White, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("${seekStepSec}s", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                            }
+                        }
+
+                        Surface(
+                            onClick = { playbackController.togglePlayPause() },
+                            shape = CircleShape,
+                            color = tokens.playAccent,
+                            modifier = Modifier.size(64.dp).testTag("video_player_play_pause")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                val playing = playbackState.status == PlaybackStatus.PLAYING
+                                Icon(
+                                    imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (playing) "Pause" else "Play",
+                                    tint = tokens.onPlayAccent,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = {
+                                playbackController.seekRelative(seekStepSec * 1000L)
+                                gestureHudText = "+${seekStepSec}s"
+                                hudGeneration++
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0x99000000),
+                            modifier = Modifier.testTag("video_player_seek_forward")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("${seekStepSec}s", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(Icons.Filled.FastForward, contentDescription = "Forward $seekStepSec seconds", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
 
-                    // Bottom Scrubber + Accessible Brightness/Volume Controls
+                    // Bottom Scrubber + Accessible Audio/Subtitle/Brightness Controls
                     Column(modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter)) {
                         val maxVal = playbackState.durationMs.coerceAtLeast(1L).toFloat()
                         Slider(
@@ -814,6 +910,11 @@ fun LocalVideoPlayerScreen(
                                 color = Color.White
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (playbackState.audioTracks.size > 1) {
+                                    IconButton(onClick = { showAudioTrackSheet = true }) {
+                                        Icon(Icons.Filled.Audiotrack, contentDescription = "Audio tracks", tint = Color.White)
+                                    }
+                                }
                                 IconButton(onClick = {
                                     brightnessLevel = (brightnessLevel + 0.15f).let { if (it > 1.0f) 0.2f else it }
                                     activity?.window?.let { win ->
@@ -822,6 +923,7 @@ fun LocalVideoPlayerScreen(
                                         win.attributes = lp
                                     }
                                     gestureHudText = "Brightness ${(brightnessLevel * 100).toInt()}%"
+                                    hudGeneration++
                                 }) {
                                     Icon(Icons.Filled.Brightness6, contentDescription = "Adjust brightness", tint = Color.White)
                                 }
@@ -838,6 +940,37 @@ fun LocalVideoPlayerScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showAudioTrackSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAudioTrackSheet = false },
+            containerColor = tokens.elevatedSurface,
+            contentColor = tokens.textPrimary
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Audio Tracks", style = MaterialTheme.typography.titleLarge)
+                playbackState.audioTracks.forEach { tr ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = tr.isSelected,
+                            onClick = {
+                                playbackController.selectTrack(tr)
+                                showAudioTrackSheet = false
+                            }
+                        )
+                        Text(tr.label, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
             }
         }
     }

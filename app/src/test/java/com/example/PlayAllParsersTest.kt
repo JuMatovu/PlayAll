@@ -31,7 +31,7 @@ class PlayAllParsersTest {
         assertFalse(result.isInvalidHtmlOrEmpty)
         assertEquals(2, result.channels.size) // SD and HD preserved as distinct feed variants
         assertEquals(1, result.adultExcludedCount)
-        assertEquals(1, result.skippedCount)
+        assertEquals(2, result.skippedCount) // 1 duplicate URL + 1 unsafe file:// URL
 
         val sd = result.channels.first { it.feedId == "SD" }
         assertEquals("NTV, Uganda", sd.name)

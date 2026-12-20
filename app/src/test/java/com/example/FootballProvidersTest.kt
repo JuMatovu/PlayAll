@@ -291,7 +291,7 @@ class FootballProvidersTest {
         assertEquals(zSecs + 123L, micros)
 
         val window = buildUtcDateWindowParam(zSecs)
-        assertTrue("Expected YYYYMMDD-YYYYMMDD format, got $window", Regex("\\d{8}-\\d{8}").matches(window))
+        assertTrue("Expected single-day YYYYMMDD format, got $window", Regex("\\d{8}").matches(window))
     }
 
     @Test

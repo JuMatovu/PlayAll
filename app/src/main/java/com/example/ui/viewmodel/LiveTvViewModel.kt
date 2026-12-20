@@ -10,8 +10,10 @@ import com.example.data.local.ChannelWithStreams
 import com.example.data.local.CountryOption
 import com.example.data.local.DirectorySyncStateEntity
 import com.example.data.local.FavoriteChannelEntity
+import com.example.data.local.IptvSourceConfigEntity
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.local.XmltvProgramEntity
+import com.example.data.local.XmltvProgramReminderEntity
 import com.example.data.preferences.SettingsRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,10 +21,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LiveTvViewModel(
@@ -30,7 +33,7 @@ class LiveTvViewModel(
     private val settingsRepository: SettingsRepository
 ) : ViewModel() {
 
-    private val _selectedCountry = MutableStateFlow<String?>(null) // null = use preferredCountry
+    private val _selectedCountry = MutableStateFlow<String?>(null)
     private val _selectedCategory = MutableStateFlow("ALL")
     private val _searchQuery = MutableStateFlow("")
     private val _isRefreshing = MutableStateFlow(false)
@@ -38,12 +41,23 @@ class LiveTvViewModel(
     private val _activeInlineChannel = MutableStateFlow<ChannelWithStreams?>(null)
     private val _nowAndNextPrograms = MutableStateFlow<List<XmltvProgramEntity>>(emptyList())
 
+    // TV Guide EPG state
+    private val _guideDayOffset = MutableStateFlow(0)
+    private val _guideChannels = MutableStateFlow<List<ChannelWithStreams>>(emptyList())
+    private val _guidePrograms = MutableStateFlow<List<XmltvProgramEntity>>(emptyList())
+    private val _nowProgramsByEpgId = MutableStateFlow<Map<String, List<XmltvProgramEntity>>>(emptyMap())
+
     val selectedCategory: StateFlow<String> = _selectedCategory.asStateFlow()
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
     val syncMessage: StateFlow<String?> = _syncMessage.asStateFlow()
     val activeInlineChannel: StateFlow<ChannelWithStreams?> = _activeInlineChannel.asStateFlow()
     val nowAndNextPrograms: StateFlow<List<XmltvProgramEntity>> = _nowAndNextPrograms.asStateFlow()
+
+    val guideDayOffset: StateFlow<Int> = _guideDayOffset.asStateFlow()
+    val guideChannels: StateFlow<List<ChannelWithStreams>> = _guideChannels.asStateFlow()
+    val guidePrograms: StateFlow<List<XmltvProgramEntity>> = _guidePrograms.asStateFlow()
+    val nowProgramsByEpgId: StateFlow<Map<String, List<XmltvProgramEntity>>> = _nowProgramsByEpgId.asStateFlow()
 
     val preferredCountry: StateFlow<String> = settingsRepository.settingsFlow
         .combine(_selectedCountry) { settings, override ->
@@ -76,7 +90,7 @@ class LiveTvViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val favoriteKeys: StateFlow<Set<String>> = iptvRepository.observeFavoriteKeys()
-        .combine(MutableStateFlow(Unit)) { list, _ -> list.toSet() }
+        .map { it.toSet() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
     val favoritesList: StateFlow<List<FavoriteChannelEntity>> = iptvRepository.observeFavorites()
@@ -88,12 +102,23 @@ class LiveTvViewModel(
     val syncState: StateFlow<DirectorySyncStateEntity?> = iptvRepository.observeSyncState()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val sourceConfigs: StateFlow<List<IptvSourceConfigEntity>> = iptvRepository.observeSourceConfigs()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val xmltvReminderKeys: StateFlow<Set<String>> = iptvRepository.observeXmltvReminders()
+        .map { list -> list.map { it.programReminderKey }.toSet() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
     val totalChannelCount: StateFlow<Int> = iptvRepository.observeTotalChannelCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     private var initialRefreshTriggered = false
 
     fun ensureDirectoryLoadedOnVisit() {
+        viewModelScope.launch {
+            iptvRepository.ensureDefaultSourcesSeeded()
+            refreshNowAndNextMap()
+        }
         if (initialRefreshTriggered) return
         initialRefreshTriggered = true
         refreshDirectory(force = false)
@@ -109,12 +134,72 @@ class LiveTvViewModel(
                     if (!res.fromCacheNotModified) {
                         _syncMessage.value = "Loaded ${res.channelCount} channels"
                     }
+                    refreshNowAndNextMap()
                 }
                 is SyncOutcome.Error -> {
                     _syncMessage.value = res.message
                 }
             }
             _isRefreshing.value = false
+        }
+    }
+
+    fun setSourceEnabled(sourceId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            iptvRepository.setSourceEnabled(sourceId, enabled)
+            _isRefreshing.value = false
+        }
+    }
+
+    fun refreshSingleSource(sourceId: String) {
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            when (val res = iptvRepository.refreshSourceById(sourceId)) {
+                is SyncOutcome.Success -> _syncMessage.value = "Refreshed source (${res.channelCount} stations)"
+                is SyncOutcome.Error -> _syncMessage.value = res.message
+            }
+            _isRefreshing.value = false
+        }
+    }
+
+    fun loadTvGuide(dayOffset: Int = _guideDayOffset.value) {
+        _guideDayOffset.value = dayOffset.coerceIn(-1, 1)
+        viewModelScope.launch {
+            val chList = channels.value.ifEmpty { iptvRepository.getTopGuideChannels(80) }
+            _guideChannels.value = chList
+            val (startMs, endMs) = dayWindowBounds(_guideDayOffset.value)
+            _guidePrograms.value = iptvRepository.getProgramsForRange(startMs, endMs)
+        }
+    }
+
+    fun toggleProgramReminder(program: XmltvProgramEntity, channelName: String) {
+        viewModelScope.launch {
+            val enabled = iptvRepository.toggleProgramReminder(program, channelName)
+            _syncMessage.value = if (enabled) {
+                "Reminder set for ${program.title}"
+            } else {
+                "Reminder cancelled for ${program.title}"
+            }
+        }
+    }
+
+    fun refreshNowAndNextMap() {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val windowEnd = now + 4L * 3600_000L
+            val list = iptvRepository.getProgramsForRange(now - 3600_000L, windowEnd)
+            val grouped = HashMap<String, MutableList<XmltvProgramEntity>>()
+            list.forEach { prog ->
+                grouped.getOrPut(prog.channelId.lowercase()) { ArrayList() }.add(prog)
+                val base = prog.channelId.substringBefore("@").lowercase()
+                if (base != prog.channelId.lowercase()) {
+                    grouped.getOrPut(base) { ArrayList() }.add(prog)
+                }
+            }
+            _nowProgramsByEpgId.value = grouped.mapValues { (_, progs) ->
+                progs.filter { it.endEpochMs > now }.sortedBy { it.startEpochMs }.take(2)
+            }
         }
     }
 
@@ -157,7 +242,8 @@ class LiveTvViewModel(
     fun openChannelPlayer(channel: ChannelWithStreams) {
         _activeInlineChannel.value = channel
         viewModelScope.launch {
-            _nowAndNextPrograms.value = iptvRepository.getNowAndNextPrograms(channel.channel.tvgId)
+            val epgKey = channel.channel.epgChannelId?.takeIf { it.isNotBlank() } ?: channel.channel.tvgId
+            _nowAndNextPrograms.value = iptvRepository.getNowAndNextPrograms(epgKey)
         }
     }
 
@@ -178,6 +264,20 @@ class LiveTvViewModel(
 
     fun clearSyncMessage() {
         _syncMessage.value = null
+    }
+
+    private fun dayWindowBounds(dayOffset: Int): Pair<Long, Long> {
+        val cal = Calendar.getInstance().apply {
+            add(Calendar.DAY_OF_YEAR, dayOffset)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val start = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, 1)
+        val end = cal.timeInMillis
+        return start to end
     }
 
     private data class FilterParams(

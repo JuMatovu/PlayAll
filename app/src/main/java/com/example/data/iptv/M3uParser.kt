@@ -24,7 +24,11 @@ data class ChannelMetadataEnrichment(
     val name: String,
     val country: String,
     val isNsfw: Boolean,
-    val categories: List<String>
+    val categories: List<String>,
+    val logoUrl: String? = null,
+    val feedLabel: String? = null,
+    val languageNames: String? = null,
+    val epgChannelId: String? = null
 )
 
 object OfficialCategories {
@@ -76,8 +80,26 @@ object CountryNames {
         "IN" to "India",
         "FR" to "France",
         "DE" to "Germany",
+        "ES" to "Spain",
+        "IT" to "Italy",
+        "PT" to "Portugal",
+        "BR" to "Brazil",
         "INT" to "International"
     )
+
+    private val nameToCode: Map<String, String> by lazy {
+        val map = HashMap<String, String>()
+        extraNames.forEach { (code, name) ->
+            if (code != "UK") map[name.lowercase(Locale.ROOT)] = code
+        }
+        Locale.getISOCountries().forEach { iso ->
+            val disp = Locale("", iso).getDisplayCountry(Locale.ENGLISH)
+            if (disp.isNotBlank()) map.putIfAbsent(disp.lowercase(Locale.ROOT), iso.uppercase(Locale.ROOT))
+        }
+        map["uk"] = "GB"
+        map["usa"] = "US"
+        map
+    }
 
     fun resolveName(code: String): String {
         val clean = code.trim().uppercase(Locale.ROOT)
@@ -86,6 +108,12 @@ object CountryNames {
         val loc = Locale("", clean)
         val display = loc.getDisplayCountry(Locale.ENGLISH)
         return if (display.isNullOrBlank() || display == clean) clean else display
+    }
+
+    fun resolveCodeFromCountryName(candidate: String): String? {
+        val norm = candidate.trim().lowercase(Locale.ROOT)
+        if (norm.isBlank()) return null
+        return nameToCode[norm]
     }
 }
 
@@ -97,10 +125,11 @@ object M3uParser {
     fun parse(
         rawText: String,
         sourceNamespace: String = "builtin",
+        sourceLabel: String = "IPTV-org",
         enrichmentByChannelId: Map<String, ChannelMetadataEnrichment> = emptyMap(),
-        categoryNamesById: Map<String, String> = OfficialCategories.ordered.toMap() + ("other" to "Other")
+        categoryNamesById: Map<String, String> = OfficialCategories.ordered.toMap() + ("other" to "Other"),
+        existingUrlsToSkip: Set<String> = emptySet()
     ): ParsedPlaylistResult {
-        // Strip UTF-8 BOM if present
         val cleaned = rawText.removePrefix("\uFEFF")
         val trimmedStart = cleaned.trimStart()
 
@@ -138,7 +167,6 @@ object M3uParser {
             }
         }
 
-        // Distinguish HLS playback manifest from station directory
         if (hasHlsTags && !hasExtInf) {
             return ParsedPlaylistResult(
                 channels = emptyList(),
@@ -156,8 +184,10 @@ object M3uParser {
         val streamMap = LinkedHashMap<String, StreamSourceEntity>()
         val crossRefSet = LinkedHashSet<ChannelCategoryCrossRef>()
         val usedCategories = LinkedHashMap<String, CategoryEntity>()
+        val seenUrlsInParse = HashSet<String>(existingUrlsToSkip)
 
         var pendingExtInf: PendingExtInf? = null
+        var pendingExtGrp: String? = null
         var pendingReferrer: String? = null
         var pendingUserAgent: String? = null
         var skippedCount = 0
@@ -173,8 +203,12 @@ object M3uParser {
                     line.startsWith("#EXTM3U", ignoreCase = true) -> Unit
                     line.startsWith("#EXTINF:", ignoreCase = true) -> {
                         pendingExtInf = parseExtInfLine(line)
+                        pendingExtGrp = null
                         pendingReferrer = null
                         pendingUserAgent = null
+                    }
+                    line.startsWith("#EXTGRP:", ignoreCase = true) -> {
+                        pendingExtGrp = line.substringAfter("#EXTGRP:", "").trim().takeIf { it.isNotBlank() }
                     }
                     line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                         val opt = line.substringAfter("#EXTVLCOPT:", "").trim()
@@ -184,18 +218,16 @@ object M3uParser {
                             pendingUserAgent = opt.substringAfter("=", "").trim().take(200)
                         }
                     }
-                    else -> {
-                        // Never execute directives like #KODIPROP, #EXTGRP, or comments
-                    }
                 }
                 continue
             }
 
-            // Stream URL line
             val extInf = pendingExtInf
+            val extGrp = pendingExtGrp
             val referrer = pendingReferrer
             val userAgent = pendingUserAgent
             pendingExtInf = null
+            pendingExtGrp = null
             pendingReferrer = null
             pendingUserAgent = null
 
@@ -203,20 +235,23 @@ object M3uParser {
                 skippedCount++
                 continue
             }
+            val normalizedUrl = normalizeStreamUrl(line)
+            if (normalizedUrl in seenUrlsInParse) {
+                skippedCount++
+                continue
+            }
 
             val tvgIdRaw = extInf?.tvgId?.trim().orEmpty()
-            // Preserve feed variant (e.g., "Channel.ug@SD" -> base channelId "Channel.ug", feedId "SD")
             val baseChannelId = tvgIdRaw.substringBefore("@").trim()
             val feedId = if (tvgIdRaw.contains("@")) tvgIdRaw.substringAfter("@").trim().ifEmpty { null } else null
 
-            val enriched = enrichmentByChannelId[baseChannelId] ?: enrichmentByChannelId[tvgIdRaw]
+            val enriched = enrichmentByChannelId[tvgIdRaw] ?: enrichmentByChannelId[baseChannelId]
 
             val title = extInf?.title?.takeIf { it.isNotBlank() }
                 ?: enriched?.name?.takeIf { it.isNotBlank() }
                 ?: deriveNameFromUrl(line)
 
-            val rawGroups = extInf?.groupTitle.orEmpty()
-                .split(';')
+            val rawGroups = ((extInf?.groupTitle.orEmpty().split(';')) + listOfNotNull(extGrp))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
 
@@ -230,12 +265,19 @@ object M3uParser {
                 continue
             }
 
+            val countryFromGroup = rawGroups.firstNotNullOfOrNull { CountryNames.resolveCodeFromCountryName(it) }
             val countryCode = resolveCountryCode(
                 tvgCountry = extInf?.tvgCountry,
-                enrichedCountry = enriched?.country,
+                enrichedCountry = enriched?.country ?: countryFromGroup,
                 tvgId = baseChannelId
             )
             val countryName = CountryNames.resolveName(countryCode)
+
+            val canonicalStationId = computeCanonicalStationId(
+                baseChannelId = baseChannelId,
+                name = title,
+                countryCode = countryCode
+            )
 
             val channelKey = buildStableChannelKey(
                 sourceNamespace = sourceNamespace,
@@ -245,7 +287,6 @@ object M3uParser {
                 streamUrl = line
             )
 
-            // Categories: combine enriched categories + group-title mappings
             val catIds = LinkedHashSet<String>()
             var hasExplicitSafety = false
 
@@ -253,39 +294,41 @@ object M3uParser {
                 hasExplicitSafety = !enriched.isNsfw
                 enriched.categories.forEach { rawCat ->
                     val norm = rawCat.trim().lowercase(Locale.ROOT)
-                    if (norm in OfficialCategories.officialIds) {
-                        catIds.add(norm)
-                    } else {
-                        catIds.add(OfficialCategories.normalizeGroupToCategoryId(norm))
-                    }
+                    if (norm in OfficialCategories.officialIds) catIds.add(norm)
+                    else catIds.add(OfficialCategories.normalizeGroupToCategoryId(norm))
                 }
             }
 
             rawGroups.forEach { grp ->
+                // If group is solely a country name (Romaxa55 style), don't classify it if other categories exist
+                if (CountryNames.resolveCodeFromCountryName(grp) != null && rawGroups.size > 1) return@forEach
                 val mapped = OfficialCategories.normalizeGroupToCategoryId(grp)
                 if (mapped == "kids") {
-                    // Only treat explicit kids tag + non-nsfw context as valid Kids genre
-                    if (enriched == null || !enriched.isNsfw) {
-                        catIds.add("kids")
-                    }
-                } else {
+                    if (enriched == null || !enriched.isNsfw) catIds.add("kids")
+                } else if (mapped != "other" || catIds.isEmpty()) {
                     catIds.add(mapped)
                 }
             }
 
-            if (catIds.isEmpty()) {
-                catIds.add("other")
-            }
+            if (catIds.isEmpty()) catIds.add("other")
 
             val existing = channelMap[channelKey]
-            val resolvedLogo = extInf?.tvgLogo?.takeIf { isValidHttpUrl(it) } ?: existing?.logoUrl
-            val primaryGroup = catIds.firstOrNull()?.let { categoryNamesById[it] ?: it.replaceFirstChar { c -> c.uppercase() } } ?: "Other"
+            val resolvedLogo = extInf?.tvgLogo?.takeIf { isValidHttpUrl(it) }
+                ?: enriched?.logoUrl?.takeIf { isValidHttpUrl(it) }
+                ?: existing?.logoUrl
+            val primaryGroup = catIds.firstOrNull { it != "other" }?.let {
+                categoryNamesById[it] ?: it.replaceFirstChar { c -> c.uppercase() }
+            } ?: "Other"
 
             if (existing == null) {
                 channelMap[channelKey] = ChannelEntity(
                     channelKey = channelKey,
                     tvgId = tvgIdRaw.ifEmpty { null },
+                    canonicalStationId = canonicalStationId,
                     feedId = feedId,
+                    feedLabel = enriched?.feedLabel ?: feedId,
+                    languageNames = enriched?.languageNames ?: extInf?.tvgLanguage,
+                    epgChannelId = enriched?.epgChannelId ?: tvgIdRaw.ifEmpty { null },
                     name = title,
                     countryCode = countryCode,
                     countryName = countryName,
@@ -299,9 +342,9 @@ object M3uParser {
                 channelMap[channelKey] = existing.copy(logoUrl = resolvedLogo)
             }
 
-            // Deduplicate identical URLs per channel
-            val streamId = sha256("$channelKey|$line")
+            val streamId = sha256("$channelKey|$normalizedUrl")
             if (!streamMap.containsKey(streamId)) {
+                seenUrlsInParse.add(normalizedUrl)
                 streamMap[streamId] = StreamSourceEntity(
                     sourceId = streamId,
                     channelKey = channelKey,
@@ -311,6 +354,9 @@ object M3uParser {
                     qualityLabel = extInf?.qualityLabel,
                     isHls = looksLikeHlsUrl(line),
                     sourceNamespace = sourceNamespace,
+                    repoId = sourceNamespace,
+                    sourceLabel = sourceLabel,
+                    bandwidthHintKbps = guessBandwidthKbps(extInf?.qualityLabel),
                     priority = streamOrder++
                 )
             }
@@ -338,6 +384,7 @@ object M3uParser {
         val tvgId: String?,
         val tvgLogo: String?,
         val tvgCountry: String?,
+        val tvgLanguage: String?,
         val groupTitle: String?,
         val qualityLabel: String?,
         val isNsfw: Boolean?,
@@ -346,15 +393,12 @@ object M3uParser {
 
     private fun parseExtInfLine(line: String): PendingExtInf {
         val afterPrefix = line.substringAfter("#EXTINF:", "")
-        // Find the comma separating attributes/duration from the channel display title
-        // Must respect quoted strings so commas inside attributes don't split the title!
         var inQuotes = false
         var titleSplitIndex = -1
         for (i in afterPrefix.indices) {
             val ch = afterPrefix[i]
-            if (ch == '"') {
-                inQuotes = !inQuotes
-            } else if (ch == ',' && !inQuotes) {
+            if (ch == '"') inQuotes = !inQuotes
+            else if (ch == ',' && !inQuotes) {
                 titleSplitIndex = i
                 break
             }
@@ -368,7 +412,7 @@ object M3uParser {
             attrs[match.groupValues[1].lowercase(Locale.ROOT)] = match.groupValues[2].trim()
         }
 
-        val qualityMatch = Regex("""\((\d{3,4}p|4K|HD|SD|FHD)\)""", RegexOption.IGNORE_CASE).find(rawTitle)
+        val qualityMatch = Regex("""\(?(\d{3,4}p|4K|UHD|FHD|HD|SD)\)?""", RegexOption.IGNORE_CASE).find(rawTitle)
         val cleanTitle = rawTitle.trim()
 
         val nsfwVal = attrs["nsfw"]?.lowercase(Locale.ROOT)
@@ -382,6 +426,7 @@ object M3uParser {
             tvgId = attrs["tvg-id"],
             tvgLogo = attrs["tvg-logo"],
             tvgCountry = attrs["tvg-country"],
+            tvgLanguage = attrs["tvg-language"]?.takeIf { it.isNotBlank() },
             groupTitle = attrs["group-title"],
             qualityLabel = qualityMatch?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT),
             isNsfw = isNsfw,
@@ -397,11 +442,33 @@ object M3uParser {
         val fromEnriched = enrichedCountry?.trim()?.uppercase(Locale.ROOT)
         if (!fromEnriched.isNullOrBlank() && fromEnriched.length in 2..3) return fromEnriched
 
-        // iptv-org tvg-ids look like "UBCTV.ug" or "BBCNews.uk@SD"
         val dotPart = tvgId.substringAfterLast('.', "").trim().uppercase(Locale.ROOT)
         if (dotPart.length == 2 && dotPart.all { it.isLetter() }) return dotPart
 
         return "INT"
+    }
+
+    fun computeCanonicalStationId(baseChannelId: String, name: String, countryCode: String): String {
+        if (baseChannelId.isNotBlank()) return baseChannelId.lowercase(Locale.ROOT)
+        val normName = name.lowercase(Locale.ROOT)
+            .replace(Regex("\\((hd|sd|fhd|4k|uhd|\\d{3,4}p)\\)", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (normName.isBlank()) "" else "st:${countryCode.lowercase(Locale.ROOT)}:$normName"
+    }
+
+    fun normalizeStreamUrl(url: String): String = url.trim().trimEnd('/')
+
+    private fun guessBandwidthKbps(qualityLabel: String?): Int? {
+        return when (qualityLabel?.uppercase(Locale.ROOT)) {
+            "4K", "UHD", "2160P" -> 8000
+            "FHD", "1080P" -> 4200
+            "HD", "720P" -> 2400
+            "576P", "480P", "SD" -> 1100
+            "360P", "240P" -> 600
+            else -> null
+        }
     }
 
     fun buildStableChannelKey(

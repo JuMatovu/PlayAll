@@ -19,7 +19,9 @@ interface LiveTvDao {
           AND (:searchQuery = '' OR c.name LIKE '%' || :searchQuery || '%' OR c.countryName LIKE '%' || :searchQuery || '%')
           AND (:categoryId = 'ALL' OR (
                 :categoryId = 'FAVORITES' AND EXISTS (
-                    SELECT 1 FROM favorite_channels f WHERE f.channelKey = c.channelKey
+                    SELECT 1 FROM favorite_channels f
+                    WHERE f.channelKey = c.channelKey
+                       OR (f.canonicalStationId IS NOT NULL AND f.canonicalStationId != '' AND f.canonicalStationId = c.canonicalStationId)
                 )
           ) OR (
                 :categoryId != 'FAVORITES' AND EXISTS (
@@ -53,6 +55,17 @@ interface LiveTvDao {
     @Transaction
     @Query("SELECT * FROM channels WHERE channelKey = :channelKey LIMIT 1")
     suspend fun getChannelByKey(channelKey: String): ChannelWithStreams?
+
+    @Transaction
+    @Query("SELECT * FROM channels WHERE canonicalStationId = :canonicalStationId AND canonicalStationId != ''")
+    suspend fun getChannelsByCanonicalId(canonicalStationId: String): List<ChannelWithStreams>
+
+    @Transaction
+    @Query("SELECT * FROM channels WHERE isAdult = 0 ORDER BY name COLLATE NOCASE ASC LIMIT :limit")
+    suspend fun getTopChannels(limit: Int = 60): List<ChannelWithStreams>
+
+    @Query("SELECT url FROM stream_sources WHERE sourceNamespace != :excludeNamespace")
+    suspend fun getAllStreamUrlsExcludingNamespace(excludeNamespace: String): List<String>
 
     @Query(
         """
@@ -115,6 +128,35 @@ interface LiveTvDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSyncState(state: DirectorySyncStateEntity)
+
+    // Multi-source IPTV config
+    @Query("SELECT * FROM iptv_source_configs ORDER BY sourceId ASC")
+    fun observeIptvSourceConfigs(): Flow<List<IptvSourceConfigEntity>>
+
+    @Query("SELECT * FROM iptv_source_configs ORDER BY sourceId ASC")
+    suspend fun getIptvSourceConfigs(): List<IptvSourceConfigEntity>
+
+    @Query("SELECT * FROM iptv_source_configs WHERE sourceId = :sourceId LIMIT 1")
+    suspend fun getIptvSourceConfig(sourceId: String): IptvSourceConfigEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertIptvSourceConfig(config: IptvSourceConfigEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIptvSourceConfigsIfAbsent(configs: List<IptvSourceConfigEntity>)
+
+    // Weighted endpoint ranking & Remember this source
+    @Query("SELECT * FROM stream_endpoint_metrics WHERE channelKey = :channelKey OR (canonicalStationId != '' AND canonicalStationId = :canonicalStationId)")
+    suspend fun getEndpointMetrics(channelKey: String, canonicalStationId: String): List<StreamEndpointMetricEntity>
+
+    @Query("SELECT * FROM stream_endpoint_metrics WHERE sourceUrlHash = :urlHash LIMIT 1")
+    suspend fun getEndpointMetricByHash(urlHash: String): StreamEndpointMetricEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEndpointMetric(metric: StreamEndpointMetricEntity)
+
+    @Query("UPDATE stream_endpoint_metrics SET isUserPreferred = 0 WHERE channelKey = :channelKey")
+    suspend fun clearPreferredEndpointForChannel(channelKey: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertChannels(channels: List<ChannelEntity>)
@@ -219,6 +261,38 @@ interface LiveTvDao {
         """
     )
     suspend fun getCurrentAndNextPrograms(channelId: String, nowEpochMs: Long): List<XmltvProgramEntity>
+
+    @Query(
+        """
+        SELECT * FROM xmltv_programs
+        WHERE channelId IN (:channelIds) AND endEpochMs >= :rangeStartMs AND startEpochMs <= :rangeEndMs
+        ORDER BY startEpochMs ASC
+        """
+    )
+    suspend fun getProgramsForChannelsInRange(
+        channelIds: List<String>,
+        rangeStartMs: Long,
+        rangeEndMs: Long
+    ): List<XmltvProgramEntity>
+
+    @Query(
+        """
+        SELECT * FROM xmltv_programs
+        WHERE endEpochMs >= :rangeStartMs AND startEpochMs <= :rangeEndMs
+        ORDER BY channelId ASC, startEpochMs ASC
+        LIMIT 2000
+        """
+    )
+    suspend fun getAllProgramsInRange(rangeStartMs: Long, rangeEndMs: Long): List<XmltvProgramEntity>
+
+    @Query("SELECT * FROM xmltv_reminders ORDER BY startEpochMs ASC")
+    fun observeXmltvReminders(): Flow<List<XmltvProgramReminderEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertXmltvReminder(reminder: XmltvProgramReminderEntity)
+
+    @Query("DELETE FROM xmltv_reminders WHERE programReminderKey = :key")
+    suspend fun removeXmltvReminder(key: String)
 }
 
 @Dao

@@ -21,7 +21,8 @@ data class FootballCompetitionEntity(
     indices = [
         Index(value = ["competitionCode"]),
         Index(value = ["kickoffEpochMs"]),
-        Index(value = ["status"])
+        Index(value = ["status"]),
+        Index(value = ["canonicalKey"])
     ]
 )
 data class FootballMatchEntity(
@@ -36,12 +37,32 @@ data class FootballMatchEntity(
     val awayTeamName: String,
     val awayTeamBadge: String? = null,
     val kickoffEpochMs: Long,
-    val status: String, // LIVE, HALFTIME, SCHEDULED, FINISHED, POSTPONED
+    val status: String, // LIVE, HALFTIME, SCHEDULED, FINISHED, POSTPONED, CANCELLED
     val matchMinute: String? = null,
     val homeScore: Int? = null,
     val awayScore: Int? = null,
     val venue: String? = null,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val canonicalKey: String = "",
+    val providerSource: String = "espn",
+    val rawStatus: String = "",
+    val kickoffDatePrecision: String = "EXACT", // EXACT or DATE_ONLY
+    val broadcasterSummary: String? = null,
+    val detailJson: String? = null
+)
+
+@Entity(tableName = "football_sync_state")
+data class FootballSyncStateEntity(
+    @PrimaryKey val scopeKey: String,
+    val providerName: String,
+    val correlationId: String,
+    val lastAttemptAt: Long,
+    val lastSuccessAt: Long,
+    val matchCount: Int,
+    val lastStatusCode: Int? = null,
+    val lastError: String? = null,
+    val isRateLimited: Boolean = false,
+    val retryAfterEpochMs: Long = 0L
 )
 
 @Entity(
@@ -120,7 +141,8 @@ data class MatchReminderEntity(
     val competitionName: String,
     val kickoffEpochMs: Long,
     val notifyAtEpochMs: Long,
-    val isEnabled: Boolean = true
+    val isEnabled: Boolean = true,
+    val minutesBefore: Int = 15
 )
 
 data class MatchWithBroadcasts(

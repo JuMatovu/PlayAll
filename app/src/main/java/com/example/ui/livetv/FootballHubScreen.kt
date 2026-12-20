@@ -8,7 +8,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,16 +24,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SportsSoccer
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -47,6 +49,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,7 +58,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +67,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.football.DateTimeCompat
 import com.example.data.local.ChannelEntity
 import com.example.data.local.FootballMatchEntity
 import com.example.data.local.MatchStreamEntity
@@ -75,6 +78,7 @@ import com.example.ui.components.PlayAllCard
 import com.example.ui.theme.LocalPlayAllTokens
 import com.example.ui.viewmodel.FootballSectionTab
 import com.example.ui.viewmodel.FootballViewModel
+import java.util.TimeZone
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,13 +99,21 @@ fun FootballHubScreen(
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val selectedCompetition by viewModel.selectedCompetition.collectAsStateWithLifecycle()
     val searchQuery by viewModel.sportsSearchQuery.collectAsStateWithLifecycle()
+    val selectedDate by viewModel.selectedDateYyyyMmDd.collectAsStateWithLifecycle()
+    val dateStrip by viewModel.dateStrip.collectAsStateWithLifecycle()
+    val effectiveTz by viewModel.effectiveTimeZone.collectAsStateWithLifecycle()
+    val tzPref by viewModel.timezonePreference.collectAsStateWithLifecycle()
+    val reminderLeadMin by viewModel.reminderOffsetMinutes.collectAsStateWithLifecycle()
+    val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isLoadingStandings by viewModel.isLoadingStandings.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val standingsError by viewModel.standingsError.collectAsStateWithLifecycle()
     val competitions by viewModel.competitions.collectAsStateWithLifecycle()
     val matches by viewModel.filteredMatches.collectAsStateWithLifecycle()
+    val allMatchesCount by viewModel.allMatches.collectAsStateWithLifecycle()
     val liveMatchCount by viewModel.liveMatchCount.collectAsStateWithLifecycle()
+    val nextScheduledMs by viewModel.nextScheduledKickoffMs.collectAsStateWithLifecycle()
     val standings by viewModel.standings.collectAsStateWithLifecycle()
     val effectiveStandingsComp by viewModel.effectiveStandingsCompetition.collectAsStateWithLifecycle()
     val highlights by viewModel.highlights.collectAsStateWithLifecycle()
@@ -111,20 +123,37 @@ fun FootballHubScreen(
     val favoriteTeamIds by viewModel.favoriteTeamIds.collectAsStateWithLifecycle()
     val reminderMatchIds by viewModel.reminderMatchIds.collectAsStateWithLifecycle()
     val activeFootballChannel by viewModel.activeFootballChannel.collectAsStateWithLifecycle()
+    val detailMatchItem by viewModel.selectedMatchForDetail.collectAsStateWithLifecycle()
+    val detailPayload by viewModel.selectedMatchDetail.collectAsStateWithLifecycle()
+    val isLoadingDetail by viewModel.isLoadingDetail.collectAsStateWithLifecycle()
 
     var pendingBroadcastMatch by remember { mutableStateOf<MatchWithBroadcasts?>(null) }
-    var pendingReminderMatch by remember { mutableStateOf<FootballMatchEntity?>(null) }
+    var pendingReminderPair by remember { mutableStateOf<Pair<FootballMatchEntity, Int>?>(null) }
     var externalNotice by remember { mutableStateOf<String?>(null) }
+    var showDatePicker by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        pendingReminderMatch?.let { viewModel.toggleMatchReminder(it) }
-        pendingReminderMatch = null
+        pendingReminderPair?.let { (m, mins) -> viewModel.toggleMatchReminder(m, mins) }
+        pendingReminderPair = null
     }
 
     LaunchedEffect(Unit) {
         viewModel.ensureLoadedOnVisit()
+    }
+
+    val requestReminderToggle: (FootballMatchEntity, Int) -> Unit = { match, leadMinutes ->
+        val isAdding = match.matchId !in reminderMatchIds
+        if (isAdding &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingReminderPair = match to leadMinutes
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.toggleMatchReminder(match, leadMinutes)
+        }
     }
 
     val launchMatchStream: (FootballMatchEntity, MatchStreamEntity, List<MatchStreamEntity>) -> Unit =
@@ -151,7 +180,6 @@ fun FootballHubScreen(
             }
         }
 
-    // Fullscreen player when playing a match stream or sports channel inside Football Hub
     if (isFullscreen && activeFootballChannel != null) {
         BackHandler { onSetFullscreen(false) }
         LiveTvPlayerSection(
@@ -184,13 +212,16 @@ fun FootballHubScreen(
             onSelectTrack = { playbackController.selectTrack(it) },
             onResetVideoQualityAuto = { playbackController.clearVideoQualityOverride() },
             onEnterPip = onEnterPip,
-            onSelectLiveSource = { playbackController.switchLiveSource(it) }
+            onSelectLiveSource = { playbackController.switchLiveSource(it) },
+            onSelectLiveSourceRemember = { idx, remember -> playbackController.switchLiveSource(idx, remember) },
+            onSeekRelative = { playbackController.seekRelative(it) },
+            onTogglePlayPause = { playbackController.togglePlayPause() },
+            onCancelFailover = { playbackController.cancelFailover() }
         )
         return
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Inline Football Live Player
         if (activeFootballChannel != null) {
             LiveTvPlayerSection(
                 channel = activeFootballChannel!!,
@@ -221,22 +252,24 @@ fun FootballHubScreen(
                 onSelectTrack = { playbackController.selectTrack(it) },
                 onResetVideoQualityAuto = { playbackController.clearVideoQualityOverride() },
                 onEnterPip = onEnterPip,
-                onSelectLiveSource = { playbackController.switchLiveSource(it) }
+                onSelectLiveSource = { playbackController.switchLiveSource(it) },
+                onSelectLiveSourceRemember = { idx, remember -> playbackController.switchLiveSource(idx, remember) },
+                onSeekRelative = { playbackController.seekRelative(it) },
+                onTogglePlayPause = { playbackController.togglePlayPause() },
+                onCancelFailover = { playbackController.cancelFailover() }
             )
         }
 
-        // Sub-navigation Pills: Live, Today, Upcoming, Standings, Highlights, Sports TV, My Teams
+        // Sub-navigation Pills: Live now, Today, Upcoming, Results, Standings, Highlights, Sports TV, My Teams
         LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(FootballSectionTab.entries, key = { it.name }) { tab ->
                 val isSelected = selectedTab == tab
                 val labelText = if (tab == FootballSectionTab.LIVE && liveMatchCount > 0) {
-                    "Live ($liveMatchCount)"
-                } else {
-                    tab.label
-                }
+                    "Live now ($liveMatchCount)"
+                } else tab.label
                 FilterChip(
                     selected = isSelected,
                     onClick = { viewModel.selectTab(tab) },
@@ -252,6 +285,48 @@ fun FootballHubScreen(
             }
         }
 
+        // Date Strip + Calendar Picker + Timezone pill (shown on schedule / Today tab)
+        if (selectedTab == FootballSectionTab.TODAY || selectedTab == FootballSectionTab.RESULTS) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item(key = "calendar_btn") {
+                    FilterChip(
+                        selected = false,
+                        onClick = { showDatePicker = true },
+                        leadingIcon = { Icon(Icons.Filled.CalendarToday, contentDescription = "Pick date", modifier = Modifier.size(14.dp)) },
+                        label = { Text(selectedDate) },
+                        modifier = Modifier.testTag("football_date_picker_btn")
+                    )
+                }
+                items(dateStrip, key = { it.yyyyMmDd }) { chip ->
+                    FilterChip(
+                        selected = selectedDate == chip.yyyyMmDd && selectedTab == FootballSectionTab.TODAY,
+                        onClick = { viewModel.selectDate(chip.yyyyMmDd) },
+                        label = { Text(chip.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = tokens.playAccent,
+                            selectedLabelColor = tokens.onPlayAccent,
+                            containerColor = tokens.elevatedSurface,
+                            labelColor = tokens.textPrimary
+                        ),
+                        modifier = Modifier.testTag("football_date_${chip.yyyyMmDd}")
+                    )
+                }
+                item(key = "tz_toggle") {
+                    FilterChip(
+                        selected = tzPref == "Africa/Kampala",
+                        onClick = { viewModel.toggleTimezonePreference() },
+                        leadingIcon = { Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                        label = { Text(if (tzPref == "Africa/Kampala") "Kampala EAT" else "Device TZ") },
+                        modifier = Modifier.testTag("football_tz_toggle")
+                    )
+                }
+            }
+        }
+
         // Search + Refresh Row
         Row(
             modifier = Modifier
@@ -263,7 +338,7 @@ fun FootballHubScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { viewModel.updateSearchQuery(it) },
-                placeholder = { Text("Search teams, matches, sports channels...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = { Text("Search teams, venues, leagues...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -291,7 +366,7 @@ fun FootballHubScreen(
             }
         }
 
-        // Competition Filter Chips (hidden only on Sports TV / Highlights where irrelevant)
+        // Competition Filter Chips
         if (selectedTab != FootballSectionTab.CHANNELS && selectedTab != FootballSectionTab.HIGHLIGHTS) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
@@ -331,8 +406,11 @@ fun FootballHubScreen(
             }
         }
 
-        // Non-blocking sync status or external link alert
-        val activeBanner = externalNotice ?: statusMessage
+        // Non-blocking sync status, stale timestamped cache warning, or rate-limit notice
+        val staleNotice = syncState?.takeIf { !it.lastError.isNullOrBlank() && it.lastSuccessAt > 0L }?.let {
+            "Cached schedule (${DateTimeCompat.formatRelativeAge(it.lastSuccessAt)}): ${it.lastError}"
+        }
+        val activeBanner = externalNotice ?: staleNotice ?: statusMessage
         if (!activeBanner.isNullOrBlank()) {
             Surface(
                 color = tokens.elevatedSurface,
@@ -340,6 +418,7 @@ fun FootballHubScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("football_status_banner")
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -361,7 +440,6 @@ fun FootballHubScreen(
             }
         }
 
-        // Main Content Region
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
@@ -376,15 +454,13 @@ fun FootballHubScreen(
                 FootballSectionTab.LIVE,
                 FootballSectionTab.TODAY,
                 FootballSectionTab.UPCOMING,
+                FootballSectionTab.RESULTS,
                 FootballSectionTab.MY_TEAMS -> {
                     if (selectedTab == FootballSectionTab.MY_TEAMS && favoriteTeams.isNotEmpty()) {
                         item(key = "fav_teams_row") {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(favoriteTeams, key = { it.teamId }) { team ->
-                                    Surface(
-                                        color = tokens.cardSurface,
-                                        shape = RoundedCornerShape(999.dp)
-                                    ) {
+                                    Surface(color = tokens.cardSurface, shape = RoundedCornerShape(999.dp)) {
                                         Row(
                                             modifier = Modifier.padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically
@@ -411,51 +487,55 @@ fun FootballHubScreen(
                         }
                     } else if (matches.isEmpty()) {
                         item(key = "empty_matches") {
-                            val (title, subtitle) = when (selectedTab) {
-                                FootballSectionTab.LIVE -> "No live matches right now" to "Switch to Today or Upcoming to browse scheduled kickoffs and set reminders."
-                                FootballSectionTab.MY_TEAMS -> "No favorite team fixtures" to "Tap the star icon on any team badge in a match card to follow your teams."
-                                FootballSectionTab.UPCOMING -> "No upcoming fixtures cached" to "Tap Refresh when online to sync the latest schedule."
-                                else -> "No matches found for today" to "Try selecting All Leagues, browsing Upcoming fixtures, or refreshing when connected."
-                            }
-                            val secondaryLabel = when {
-                                selectedCompetition != "ALL" -> "All Leagues"
-                                selectedTab == FootballSectionTab.LIVE || selectedTab == FootballSectionTab.TODAY -> "Browse Upcoming"
-                                else -> null
-                            }
-                            val onSecondary: (() -> Unit)? = when {
-                                selectedCompetition != "ALL" -> { { viewModel.selectCompetition("ALL") } }
-                                selectedTab == FootballSectionTab.LIVE || selectedTab == FootballSectionTab.TODAY -> { { viewModel.selectTab(FootballSectionTab.UPCOMING) } }
-                                else -> null
+                            val hasActiveFilter = selectedCompetition != "ALL" || searchQuery.isNotBlank()
+                            val nextKickLabel = nextScheduledMs?.let {
+                                " Next scheduled kickoff: ${DateTimeCompat.formatKickoffTime(it, effectiveTz, includeDay = true)}."
+                            }.orEmpty()
+                            val (title, subtitle) = when {
+                                hasActiveFilter -> "No matches match your filters" to "Clear active league or search filters to inspect all cached fixtures."
+                                selectedTab == FootballSectionTab.LIVE -> "No matches live right now." to "Switch to Today or Upcoming to browse kickoffs.$nextKickLabel"
+                                selectedTab == FootballSectionTab.RESULTS -> "No completed results for this filter" to "Refresh when online or select All Leagues to load recent results."
+                                selectedTab == FootballSectionTab.MY_TEAMS -> "No favorite team fixtures" to "Tap the star icon on any team badge in a match card to follow your teams."
+                                selectedTab == FootballSectionTab.UPCOMING -> "No upcoming fixtures cached" to "Tap Refresh when online to sync the latest schedule."
+                                allMatchesCount.isEmpty() && !syncState?.lastError.isNullOrBlank() ->
+                                    "Could not load football feed" to (syncState?.lastError ?: "Check internet connection and retry.")
+                                else -> "No matches scheduled on $selectedDate" to "Try picking another day in the date strip or checking All Leagues."
                             }
                             EmptyStateCard(
                                 title = title,
                                 subtitle = subtitle,
-                                actionLabel = "Refresh",
-                                onAction = { viewModel.refreshAll() },
-                                secondaryActionLabel = secondaryLabel,
-                                onSecondaryAction = onSecondary
+                                actionLabel = if (hasActiveFilter) "Reset filters" else "Refresh",
+                                onAction = {
+                                    if (hasActiveFilter) viewModel.resetFilters()
+                                    else viewModel.refreshAll()
+                                },
+                                secondaryActionLabel = when {
+                                    hasActiveFilter -> "Refresh"
+                                    selectedTab == FootballSectionTab.LIVE -> "Browse Today"
+                                    else -> "Browse Upcoming"
+                                },
+                                onSecondaryAction = {
+                                    when {
+                                        hasActiveFilter -> viewModel.refreshAll()
+                                        selectedTab == FootballSectionTab.LIVE -> viewModel.selectTab(FootballSectionTab.TODAY)
+                                        else -> viewModel.selectTab(FootballSectionTab.UPCOMING)
+                                    }
+                                }
                             )
                         }
                     } else {
                         items(matches, key = { it.match.matchId }) { item ->
                             FootballMatchCard(
                                 item = item,
+                                timeZone = effectiveTz,
                                 favoriteTeamIds = favoriteTeamIds,
                                 isReminderSet = item.match.matchId in reminderMatchIds,
+                                onOpenDetails = { viewModel.openMatchDetail(it) },
                                 onToggleFavoriteTeam = { id, name, badge ->
                                     viewModel.toggleFavoriteTeam(id, name, badge)
                                 },
                                 onToggleReminder = { match ->
-                                    val isAdding = match.matchId !in reminderMatchIds
-                                    if (isAdding &&
-                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                                    ) {
-                                        pendingReminderMatch = match
-                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    } else {
-                                        viewModel.toggleMatchReminder(match)
-                                    }
+                                    requestReminderToggle(match, reminderLeadMin)
                                 },
                                 onWatchLive = { clicked ->
                                     val verified = clicked.verifiedStreams
@@ -477,9 +557,7 @@ fun FootballHubScreen(
 
                 FootballSectionTab.STANDINGS -> {
                     if (isLoadingStandings && standings.isEmpty()) {
-                        item(key = "standings_loading") {
-                            LoadingStateCard("Loading league standings...")
-                        }
+                        item(key = "standings_loading") { LoadingStateCard("Loading league standings...") }
                     } else if (standings.isEmpty()) {
                         item(key = "standings_empty") {
                             EmptyStateCard(
@@ -508,10 +586,7 @@ fun FootballHubScreen(
                                         Text("PTS", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = tokens.textPrimary, modifier = Modifier.width(30.dp), textAlign = TextAlign.End)
                                     }
                                     standings.forEach { row ->
-                                        StandingsRowCard(
-                                            row = row,
-                                            isFavoriteTeam = row.teamId in favoriteTeamIds
-                                        )
+                                        StandingsRowCard(row = row, isFavoriteTeam = row.teamId in favoriteTeamIds)
                                     }
                                 }
                             }
@@ -525,9 +600,9 @@ fun FootballHubScreen(
                             EmptyStateCard(
                                 title = "No official highlights available",
                                 subtitle = if (viewModel.isSupabaseConfigured) {
-                                    "Official licensed match highlights will appear here once published by admins."
+                                    "Official licensed match highlights will appear here once synced."
                                 } else {
-                                    "Connect a configured Supabase broadcast backend to publish official match highlights."
+                                    "Connect a configured Supabase backend (ScoreBat/official feed) to unlock match highlights."
                                 },
                                 actionLabel = "Refresh",
                                 onAction = { viewModel.refreshAll() }
@@ -549,9 +624,7 @@ fun FootballHubScreen(
 
                 FootballSectionTab.CHANNELS -> {
                     if (isRefreshing && sportsChannels.isEmpty()) {
-                        item(key = "loading_sports_tv") {
-                            LoadingStateCard("Syncing official iptv-org sports directory...")
-                        }
+                        item(key = "loading_sports_tv") { LoadingStateCard("Syncing official iptv-org sports directory...") }
                     } else if (sportsChannels.isEmpty()) {
                         item(key = "empty_sports_tv") {
                             EmptyStateCard(
@@ -581,7 +654,50 @@ fun FootballHubScreen(
         }
     }
 
-    // Multi-provider Authorized Broadcast Chooser Modal
+    if (showDatePicker) {
+        val datePickerState = rememberDatePickerState()
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDatePicker = false
+                        datePickerState.selectedDateMillis?.let { pickedUtcMs ->
+                            val pickedKey = DateTimeCompat.formatYyyyMmDd(pickedUtcMs, TimeZone.getTimeZone("UTC"))
+                            viewModel.selectDate(pickedKey)
+                        }
+                    }
+                ) { Text("Select") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+
+    detailMatchItem?.let { item ->
+        FootballMatchDetailSheet(
+            item = item,
+            detail = detailPayload,
+            isLoadingDetail = isLoadingDetail,
+            timeZone = effectiveTz,
+            isReminderSet = item.match.matchId in reminderMatchIds,
+            defaultReminderMinutes = reminderLeadMin,
+            onSetReminderWithOffset = { m, leadMin ->
+                viewModel.setDefaultReminderOffset(leadMin)
+                requestReminderToggle(m, leadMin)
+            },
+            onWatchLive = { clicked ->
+                val verified = clicked.verifiedStreams
+                if (verified.size == 1) launchMatchStream(clicked.match, verified.first(), verified)
+                else if (verified.size > 1) pendingBroadcastMatch = clicked
+            },
+            onDismiss = { viewModel.closeMatchDetail() }
+        )
+    }
+
     pendingBroadcastMatch?.let { item ->
         ModalBottomSheet(
             onDismissRequest = { pendingBroadcastMatch = null },
@@ -594,15 +710,8 @@ fun FootballHubScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "${item.match.homeTeamName} vs ${item.match.awayTeamName}",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = "Select an authorized broadcast source",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.textSecondary
-                )
+                Text(text = "${item.match.homeTeamName} vs ${item.match.awayTeamName}", style = MaterialTheme.typography.titleMedium)
+                Text(text = "Select an authorized broadcast source", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
                 item.verifiedStreams.forEach { stream ->
                     val isExternal = stream.requiresExternalLaunch ||
                         stream.streamType in setOf("YOUTUBE_OFFICIAL", "LICENSED_PARTNER", "EXTERNAL_BROADCASTER")
@@ -616,9 +725,7 @@ fun FootballHubScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -649,9 +756,7 @@ private fun LoadingStateCard(message: String) {
     val tokens = LocalPlayAllTokens.current
     PlayAllCard(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
+            modifier = Modifier.fillMaxWidth().padding(20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -674,9 +779,7 @@ private fun EmptyStateCard(
     val tokens = LocalPlayAllTokens.current
     PlayAllCard(modifier = Modifier.fillMaxWidth()) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
+            modifier = Modifier.fillMaxWidth().padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Icon(Icons.Filled.SportsSoccer, contentDescription = null, tint = tokens.selectionAccent, modifier = Modifier.size(32.dp))
@@ -688,7 +791,8 @@ private fun EmptyStateCard(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = onAction,
-                    colors = ButtonDefaults.buttonColors(containerColor = tokens.playAccent, contentColor = tokens.onPlayAccent)
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.playAccent, contentColor = tokens.onPlayAccent),
+                    modifier = Modifier.testTag("football_empty_primary_action")
                 ) {
                     Text(actionLabel)
                 }

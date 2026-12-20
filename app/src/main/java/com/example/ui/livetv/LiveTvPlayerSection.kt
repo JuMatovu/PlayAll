@@ -12,8 +12,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,18 +35,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.DataSaverOn
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
@@ -71,6 +79,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -92,12 +101,19 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.data.local.ChannelWithStreams
 import com.example.data.local.XmltvProgramEntity
+import com.example.playback.LiveCapabilityMode
 import com.example.playback.PlaybackStatus
 import com.example.playback.PlaybackUiState
 import com.example.playback.TrackChoice
 import com.example.ui.components.ChannelLogoBadge
 import com.example.ui.theme.LocalPlayAllTokens
 import kotlinx.coroutines.delay
+
+enum class AspectResizeOption(val label: String, val resizeMode: Int) {
+    FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    FILL("Fill", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    ORIGINAL("Original", AspectRatioFrameLayout.RESIZE_MODE_FILL)
+}
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @OptIn(UnstableApi::class)
@@ -119,7 +135,16 @@ fun LiveTvPlayerSection(
     onSelectTrack: (TrackChoice) -> Unit,
     onResetVideoQualityAuto: () -> Unit,
     onEnterPip: () -> Unit,
-    onSelectLiveSource: (Int) -> Unit = {}
+    onSelectLiveSource: (Int) -> Unit = {},
+    onSelectLiveSourceRemember: (Int, Boolean) -> Unit = { idx, _ -> onSelectLiveSource(idx) },
+    onSeekRelative: (Long) -> Unit = {},
+    onTogglePlayPause: () -> Unit = {
+        if (player != null) {
+            if (player.isPlaying || player.playWhenReady) player.pause() else player.play()
+        }
+    },
+    onSwitchPreviousChannel: () -> Unit = {},
+    onCancelFailover: () -> Unit = {}
 ) {
     val tokens = LocalPlayAllTokens.current
     val context = LocalContext.current
@@ -127,10 +152,16 @@ fun LiveTvPlayerSection(
     var showOverlay by remember { mutableStateOf(true) }
     var showChannelDrawer by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showChangeServerSheet by remember { mutableStateOf(false) }
+    var showChannelEpgSheet by remember { mutableStateOf(false) }
+    var rememberServerChoice by remember { mutableStateOf(false) }
     var isScreenLocked by remember { mutableStateOf(false) }
     var showUnlockPill by remember { mutableStateOf(false) }
+    var aspectMode by remember { mutableStateOf(AspectResizeOption.FIT) }
     var gestureHudLabel by remember { mutableStateOf<String?>(null) }
-    var gestureHudIsBrightness by remember { mutableStateOf(true) }
+    var gestureHudMode by remember { mutableStateOf("SEEK") } // BRIGHTNESS, VOLUME, SEEK
+    var seekAccumSec by remember { mutableIntStateOf(0) }
+    var lastDoubleTapAtMs by remember { mutableLongStateOf(0L) }
     var brightnessFraction by remember {
         val current = (context as? Activity)?.window?.attributes?.screenBrightness ?: -1f
         mutableFloatStateOf(if (current in 0f..1f) current else 0.55f)
@@ -138,7 +169,11 @@ fun LiveTvPlayerSection(
     var gestureDragAccum by remember { mutableFloatStateOf(0f) }
     var hudGeneration by remember { mutableIntStateOf(0) }
 
-    // Restore original window brightness override when player unmounts
+    val seekStepSec = playbackState.seekStepSeconds.coerceIn(5, 30)
+    val canSeekBackward = playbackState.liveCapabilityMode != LiveCapabilityMode.LIVE_ONLY &&
+        playbackState.liveWindowSeekable
+    val canSeekForward = canSeekBackward && playbackState.liveEdgeLagSeconds > 1L
+
     DisposableEffect(Unit) {
         val window = (context as? Activity)?.window
         val initialBrightness = window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -151,7 +186,6 @@ fun LiveTvPlayerSection(
         }
     }
 
-    // Manage orientation cleanly on fullscreen toggle and restore on exit
     DisposableEffect(isFullscreen) {
         val activity = context as? Activity
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -167,9 +201,10 @@ fun LiveTvPlayerSection(
         }
     }
 
-    // Auto-hide controls during smooth playback
-    LaunchedEffect(showOverlay, playbackState.status, showChannelDrawer, showSettingsSheet, isScreenLocked) {
-        if (showOverlay && playbackState.status == PlaybackStatus.PLAYING && !showChannelDrawer && !showSettingsSheet && !isScreenLocked) {
+    LaunchedEffect(showOverlay, playbackState.status, showChannelDrawer, showSettingsSheet, showChangeServerSheet, showChannelEpgSheet, isScreenLocked) {
+        if (showOverlay && playbackState.status == PlaybackStatus.PLAYING &&
+            !showChannelDrawer && !showSettingsSheet && !showChangeServerSheet && !showChannelEpgSheet && !isScreenLocked
+        ) {
             delay(4000L)
             showOverlay = false
         }
@@ -186,13 +221,15 @@ fun LiveTvPlayerSection(
         if (gestureHudLabel != null) {
             delay(1300L)
             gestureHudLabel = null
+            seekAccumSec = 0
         }
     }
 
-    // Back key hierarchy: Lock -> Drawer -> Fullscreen -> Inline Player
     BackHandler(enabled = true) {
         when {
             isScreenLocked -> showUnlockPill = true
+            showChangeServerSheet -> showChangeServerSheet = false
+            showChannelEpgSheet -> showChannelEpgSheet = false
             showSettingsSheet -> showSettingsSheet = false
             showChannelDrawer -> showChannelDrawer = false
             isFullscreen -> onToggleFullscreen(false)
@@ -227,25 +264,70 @@ fun LiveTvPlayerSection(
                     factory = { ctx ->
                         PlayerView(ctx).apply {
                             useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            resizeMode = aspectMode.resizeMode
                             keepScreenOn = true
                             this.player = player
                         }
                     },
                     update = { pv ->
+                        pv.resizeMode = aspectMode.resizeMode
                         if (pv.player !== player) pv.player = player
                     },
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            if (isScreenLocked) {
-                                showUnlockPill = !showUnlockPill
-                            } else {
-                                showOverlay = !showOverlay
-                            }
+                        .pointerInput(isScreenLocked, seekStepSec, canSeekBackward, canSeekForward) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (isScreenLocked) {
+                                        showUnlockPill = !showUnlockPill
+                                    } else {
+                                        showOverlay = !showOverlay
+                                    }
+                                },
+                                onDoubleTap = { offset ->
+                                    if (isScreenLocked) return@detectTapGestures
+                                    val third = size.width / 3f
+                                    val nowMs = System.currentTimeMillis()
+                                    val withinBurst = (nowMs - lastDoubleTapAtMs) < 1200L
+                                    lastDoubleTapAtMs = nowMs
+
+                                    when {
+                                        offset.x < third -> {
+                                            if (!canSeekBackward) {
+                                                gestureHudMode = "SEEK"
+                                                gestureHudLabel = "Live only"
+                                                hudGeneration++
+                                            } else {
+                                                seekAccumSec = if (withinBurst && seekAccumSec < 0) seekAccumSec - seekStepSec else -seekStepSec
+                                                onSeekRelative(-seekStepSec * 1000L)
+                                                gestureHudMode = "SEEK"
+                                                gestureHudLabel = "${seekAccumSec}s"
+                                                hudGeneration++
+                                            }
+                                        }
+                                        offset.x > third * 2f -> {
+                                            if (!canSeekBackward) {
+                                                gestureHudMode = "SEEK"
+                                                gestureHudLabel = "Live only"
+                                                hudGeneration++
+                                            } else if (!canSeekForward) {
+                                                gestureHudMode = "SEEK"
+                                                gestureHudLabel = "At live edge"
+                                                hudGeneration++
+                                            } else {
+                                                seekAccumSec = if (withinBurst && seekAccumSec > 0) seekAccumSec + seekStepSec else seekStepSec
+                                                onSeekRelative(seekStepSec * 1000L)
+                                                gestureHudMode = "SEEK"
+                                                gestureHudLabel = "+${seekAccumSec}s"
+                                                hudGeneration++
+                                            }
+                                        }
+                                        else -> {
+                                            onTogglePlayPause()
+                                        }
+                                    }
+                                }
+                            )
                         }
                         .pointerInput(isScreenLocked) {
                             if (isScreenLocked) return@pointerInput
@@ -267,7 +349,7 @@ fun LiveTvPlayerSection(
                                             attrs.screenBrightness = brightnessFraction
                                             window.attributes = attrs
                                         }
-                                        gestureHudIsBrightness = true
+                                        gestureHudMode = "BRIGHTNESS"
                                         gestureHudLabel = "Brightness ${(brightnessFraction * 100).toInt()}%"
                                         hudGeneration++
                                     } else if (audioManager != null) {
@@ -279,12 +361,12 @@ fun LiveTvPlayerSection(
                                             val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                                             val nextVol = (curVol + steps).coerceIn(0, maxVol)
                                             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
-                                            gestureHudIsBrightness = false
+                                            gestureHudMode = "VOLUME"
                                             gestureHudLabel = "Volume ${(nextVol * 100 / maxVol)}%"
                                             hudGeneration++
                                         } else {
                                             val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                            gestureHudIsBrightness = false
+                                            gestureHudMode = "VOLUME"
                                             gestureHudLabel = "Volume ${(curVol * 100 / maxVol)}%"
                                             hudGeneration++
                                         }
@@ -295,7 +377,7 @@ fun LiveTvPlayerSection(
                 )
             }
 
-            // Brightness / Volume gesture HUD feedback pill
+            // Gesture HUD feedback pill (Brightness, Volume, or Seek step)
             if (gestureHudLabel != null) {
                 Surface(
                     color = Color(0xCC060E1F),
@@ -307,8 +389,13 @@ fun LiveTvPlayerSection(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val iconVec = when (gestureHudMode) {
+                            "BRIGHTNESS" -> Icons.Filled.BrightnessHigh
+                            "VOLUME" -> Icons.AutoMirrored.Filled.VolumeUp
+                            else -> Icons.Filled.Schedule
+                        }
                         Icon(
-                            imageVector = if (gestureHudIsBrightness) Icons.Filled.BrightnessHigh else Icons.AutoMirrored.Filled.VolumeUp,
+                            imageVector = iconVec,
                             contentDescription = null,
                             tint = tokens.playAccent,
                             modifier = Modifier.size(20.dp)
@@ -348,7 +435,7 @@ fun LiveTvPlayerSection(
                 }
             }
 
-            // Buffering / Preparing overlay
+            // Buffering / Failover overlay (non-blocking w/ Cancel, Retry & Change server)
             if (playbackState.status == PlaybackStatus.PREPARING || playbackState.status == PlaybackStatus.BUFFERING) {
                 Box(
                     modifier = Modifier
@@ -365,8 +452,17 @@ fun LiveTvPlayerSection(
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        TextButton(onClick = onClose) {
-                            Text("Cancel", color = tokens.playAccent)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (playbackState.totalSources > 1) {
+                                TextButton(onClick = { showChangeServerSheet = true }) {
+                                    Text("Change server", color = tokens.playAccent)
+                                }
+                            }
+                            TextButton(onClick = {
+                                if (playbackState.isFailoverInProgress) onCancelFailover() else onClose()
+                            }) {
+                                Text("Cancel", color = Color.White)
+                            }
                         }
                     }
                 }
@@ -408,8 +504,14 @@ fun LiveTvPlayerSection(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Retry")
                             }
-                            OutlinedButton(onClick = onTryAnotherStation) {
-                                Text("Next Station", color = Color.White)
+                            if (playbackState.totalSources > 1) {
+                                OutlinedButton(onClick = { showChangeServerSheet = true }) {
+                                    Text("Change server", color = tokens.playAccent)
+                                }
+                            } else {
+                                OutlinedButton(onClick = onTryAnotherStation) {
+                                    Text("Next Station", color = Color.White)
+                                }
                             }
                         }
                     }
@@ -445,21 +547,32 @@ fun LiveTvPlayerSection(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (playbackState.status == PlaybackStatus.PLAYING) {
-                                Surface(
-                                    color = tokens.liveBadge,
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Text(
-                                        text = "LIVE",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = tokens.onLiveBadge,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
+                            val badgeText = when {
+                                playbackState.isBehindLiveEdge -> "${playbackState.liveEdgeLagSeconds}s behind"
+                                playbackState.liveCapabilityMode == LiveCapabilityMode.LOCAL_TIMESHIFT ->
+                                    "LIVE • TS ${playbackState.timeShiftBufferedSeconds}s"
+                                playbackState.liveCapabilityMode == LiveCapabilityMode.PROVIDER_DVR -> "LIVE • DVR"
+                                playbackState.timeShiftBypassReason != null -> "LIVE ONLY"
+                                else -> "LIVE"
                             }
-                            Column {
+                            val badgeColor = if (playbackState.isBehindLiveEdge) tokens.selectionAccent else tokens.liveBadge
+                            Surface(
+                                color = badgeColor,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (playbackState.isBehindLiveEdge) tokens.onSelectionAccent else tokens.onLiveBadge,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(
+                                modifier = Modifier.clickable(enabled = nowAndNextPrograms.isNotEmpty()) {
+                                    showChannelEpgSheet = true
+                                }
+                            ) {
                                 Text(
                                     text = channel.channel.name,
                                     style = MaterialTheme.typography.titleSmall,
@@ -467,9 +580,11 @@ fun LiveTvPlayerSection(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (nowAndNextPrograms.isNotEmpty()) {
+                                val subLine = nowAndNextPrograms.firstOrNull()?.let { "Now: ${it.title}" }
+                                    ?: playbackState.timeShiftBypassReason
+                                if (!subLine.isNullOrBlank()) {
                                     Text(
-                                        text = "Now: ${nowAndNextPrograms.first().title}",
+                                        text = subLine,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = tokens.playAccent,
                                         maxLines = 1,
@@ -480,6 +595,41 @@ fun LiveTvPlayerSection(
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (playbackState.hasPreviousChannel) {
+                                IconButton(
+                                    onClick = onSwitchPreviousChannel,
+                                    modifier = Modifier.testTag("live_player_previous_channel")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.History,
+                                        contentDescription = "Previous channel: ${playbackState.previousChannelName}",
+                                        tint = tokens.playAccent
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    aspectMode = when (aspectMode) {
+                                        AspectResizeOption.FIT -> AspectResizeOption.FILL
+                                        AspectResizeOption.FILL -> AspectResizeOption.ORIGINAL
+                                        AspectResizeOption.ORIGINAL -> AspectResizeOption.FIT
+                                    }
+                                    gestureHudMode = "SEEK"
+                                    gestureHudLabel = "Aspect: ${aspectMode.label}"
+                                    hudGeneration++
+                                },
+                                modifier = Modifier.testTag("live_player_aspect")
+                            ) {
+                                Icon(Icons.Filled.AspectRatio, contentDescription = "Aspect ratio (${aspectMode.label})", tint = Color.White)
+                            }
+                            if (playbackState.totalSources > 1) {
+                                IconButton(
+                                    onClick = { showChangeServerSheet = true },
+                                    modifier = Modifier.testTag("live_player_change_server")
+                                ) {
+                                    Icon(Icons.Filled.Dns, contentDescription = "Change server", tint = Color.White)
+                                }
+                            }
                             IconButton(
                                 onClick = {
                                     isScreenLocked = true
@@ -488,44 +638,98 @@ fun LiveTvPlayerSection(
                                 },
                                 modifier = Modifier.testTag("live_player_lock")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.LockOpen,
-                                    contentDescription = "Lock screen controls",
-                                    tint = Color.White
-                                )
+                                Icon(Icons.Filled.LockOpen, contentDescription = "Lock screen controls", tint = Color.White)
                             }
                             if (isFullscreen) {
                                 IconButton(onClick = { showChannelDrawer = !showChannelDrawer }) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.List,
-                                        contentDescription = "Channel drawer",
-                                        tint = Color.White
-                                    )
+                                    Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Channel drawer", tint = Color.White)
                                 }
                             }
                             IconButton(onClick = onEnterPip) {
-                                Icon(
-                                    imageVector = Icons.Filled.PictureInPictureAlt,
-                                    contentDescription = "Picture in picture",
-                                    tint = Color.White
-                                )
+                                Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture in picture", tint = Color.White)
                             }
                             IconButton(onClick = { showSettingsSheet = true }) {
-                                Icon(
-                                    imageVector = Icons.Filled.HighQuality,
-                                    contentDescription = "Quality, audio and captions",
-                                    tint = Color.White
-                                )
+                                Icon(Icons.Filled.HighQuality, contentDescription = "Quality, audio and captions", tint = Color.White)
                             }
                             IconButton(
                                 onClick = onClose,
                                 modifier = Modifier.testTag("live_player_close")
                             ) {
+                                Icon(Icons.Filled.Close, contentDescription = "Close live player", tint = Color.White)
+                            }
+                        }
+                    }
+
+                    // Center Transport Row: [-Xs]  [Play/Pause]  [+Xs]
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        if (canSeekBackward) {
+                            Surface(
+                                onClick = {
+                                    onSeekRelative(-seekStepSec * 1000L)
+                                    gestureHudMode = "SEEK"
+                                    gestureHudLabel = "-${seekStepSec}s"
+                                    hudGeneration++
+                                },
+                                color = Color(0x99060E1F),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("live_player_seek_back")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Filled.FastRewind, contentDescription = "Rewind $seekStepSec seconds", tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("${seekStepSec}s", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                }
+                            }
+                        }
+
+                        Surface(
+                            onClick = onTogglePlayPause,
+                            shape = CircleShape,
+                            color = tokens.playAccent.copy(alpha = 0.92f),
+                            modifier = Modifier
+                                .size(50.dp)
+                                .testTag("live_player_play_pause")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                val playing = playbackState.status == PlaybackStatus.PLAYING
                                 Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Close live player",
-                                    tint = Color.White
+                                    imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (playing) "Pause" else "Play",
+                                    tint = tokens.onPlayAccent,
+                                    modifier = Modifier.size(28.dp)
                                 )
+                            }
+                        }
+
+                        if (canSeekBackward) {
+                            Surface(
+                                onClick = {
+                                    if (canSeekForward) {
+                                        onSeekRelative(seekStepSec * 1000L)
+                                        gestureHudMode = "SEEK"
+                                        gestureHudLabel = "+${seekStepSec}s"
+                                        hudGeneration++
+                                    }
+                                },
+                                color = if (canSeekForward) Color(0x99060E1F) else Color(0x44060E1F),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("live_player_seek_forward")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("${seekStepSec}s", style = MaterialTheme.typography.labelMedium, color = if (canSeekForward) Color.White else Color.Gray)
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Icon(Icons.Filled.FastForward, contentDescription = "Forward $seekStepSec seconds", tint = if (canSeekForward) Color.White else Color.Gray, modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     }
@@ -547,7 +751,7 @@ fun LiveTvPlayerSection(
                                         onSelectChannel(prev)
                                     }
                                 ) {
-                                    Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous channel", tint = Color.White)
+                                    Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous list channel", tint = Color.White)
                                 }
                                 IconButton(
                                     onClick = {
@@ -555,14 +759,15 @@ fun LiveTvPlayerSection(
                                         onSelectChannel(next)
                                     }
                                 ) {
-                                    Icon(Icons.Filled.SkipNext, contentDescription = "Next channel", tint = Color.White)
+                                    Icon(Icons.Filled.SkipNext, contentDescription = "Next list channel", tint = Color.White)
                                 }
                             }
                             if (playbackState.isBehindLiveEdge) {
                                 Surface(
                                     onClick = onGoLive,
                                     color = tokens.playAccent,
-                                    shape = RoundedCornerShape(999.dp)
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.testTag("live_player_go_live")
                                 ) {
                                     Text(
                                         text = "Go live",
@@ -575,12 +780,19 @@ fun LiveTvPlayerSection(
                                 Text(
                                     text = "${channel.channel.countryName} • ${channel.channel.primaryGroup}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFD5E1F5)
+                                    color = Color(0xFFD5E1F5),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (nowAndNextPrograms.isNotEmpty()) {
+                                TextButton(onClick = { showChannelEpgSheet = true }) {
+                                    Text("EPG", style = MaterialTheme.typography.labelLarge, color = tokens.playAccent)
+                                }
+                            }
                             IconButton(onClick = onClose) {
                                 Icon(Icons.Filled.Stop, contentDescription = "Stop stream", tint = Color.White)
                             }
@@ -634,17 +846,10 @@ fun LiveTvPlayerSection(
                                     shape = RoundedCornerShape(12.dp)
                                 ) {
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(8.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        ChannelLogoBadge(
-                                            name = item.channel.name,
-                                            logoUrl = item.channel.logoUrl,
-                                            size = 38.dp,
-                                            cornerRadius = 8.dp
-                                        )
+                                        ChannelLogoBadge(name = item.channel.name, logoUrl = item.channel.logoUrl, size = 38.dp, cornerRadius = 8.dp)
                                         Spacer(modifier = Modifier.width(10.dp))
                                         Text(
                                             text = item.channel.name,
@@ -659,6 +864,154 @@ fun LiveTvPlayerSection(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Dedicated "Change Server" Bottom Sheet with Automatic, Quality & Health Metrics, and Remember selection
+    if (showChangeServerSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showChangeServerSheet = false },
+            containerColor = tokens.elevatedSurface,
+            contentColor = tokens.textPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .testTag("change_server_sheet"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Change Server", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Weighted ranking prioritizes fast startup, reliability, and low buffering.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.textSecondary
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Remember my source for this station", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = rememberServerChoice,
+                        onCheckedChange = { rememberServerChoice = it }
+                    )
+                }
+
+                // Automatic (top ranked)
+                Surface(
+                    onClick = {
+                        onSelectLiveSourceRemember(0, false)
+                        showChangeServerSheet = false
+                    },
+                    color = tokens.cardSurface,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = playbackState.currentSourceIndex == 0 &&
+                                playbackState.rankedEndpoints.firstOrNull()?.isUserPreferred != true,
+                            onClick = {
+                                onSelectLiveSourceRemember(0, false)
+                                showChangeServerSheet = false
+                            }
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Automatic (Recommended)", style = MaterialTheme.typography.titleSmall)
+                            Text("Clears pinned server & chooses highest-ranked source", style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                        }
+                    }
+                }
+
+                playbackState.rankedEndpoints.forEachIndexed { idx, ep ->
+                    val rateLabel = ep.successRate?.let { "${(it * 100).toInt()}% reliable" } ?: "Untested"
+                    val kbpsLabel = ep.measuredBitrateKbps.takeIf { it > 0 }?.let { "${it} kbps" }
+                    val protoLabel = if (ep.stream.isHls) "HLS" else "Stream"
+                    Surface(
+                        onClick = {
+                            onSelectLiveSourceRemember(idx, rememberServerChoice)
+                            showChangeServerSheet = false
+                        },
+                        color = tokens.cardSurface,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = idx == playbackState.currentSourceIndex,
+                                onClick = {
+                                    onSelectLiveSourceRemember(idx, rememberServerChoice)
+                                    showChangeServerSheet = false
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = listOfNotNull(
+                                        ep.stream.sourceLabel.ifBlank { "Source ${idx + 1}" },
+                                        ep.stream.qualityLabel,
+                                        if (ep.isUserPreferred) "Pinned" else null
+                                    ).joinToString(" • "),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = tokens.textPrimary
+                                )
+                                Text(
+                                    text = listOfNotNull(protoLabel, rateLabel, kbpsLabel).joinToString(" • "),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Channel Now / Next EPG Sheet
+    if (showChannelEpgSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showChannelEpgSheet = false },
+            containerColor = tokens.elevatedSurface,
+            contentColor = tokens.textPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("${channel.channel.name} Schedule", style = MaterialTheme.typography.titleLarge)
+                if (nowAndNextPrograms.isEmpty()) {
+                    Text("No EPG schedule available for this channel.", style = MaterialTheme.typography.bodyMedium, color = tokens.textSecondary)
+                } else {
+                    nowAndNextPrograms.forEachIndexed { idx, prog ->
+                        Surface(color = tokens.cardSurface, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = if (idx == 0) "NOW • ${formatProgWindow(prog.startEpochMs, prog.endEpochMs)}" else "NEXT • ${formatProgWindow(prog.startEpochMs, prog.endEpochMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.playAccent
+                                )
+                                Text(prog.title, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                                prog.description?.let {
+                                    Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }
@@ -792,27 +1145,16 @@ fun LiveTvPlayerSection(
                 }
 
                 if (playbackState.sourceLabels.size > 1) {
-                    Text("Alternative Authorized Sources", style = MaterialTheme.typography.titleSmall)
-                    playbackState.sourceLabels.forEachIndexed { idx, label ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onSelectLiveSource(idx)
-                                    showSettingsSheet = false
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = idx == playbackState.currentSourceIndex,
-                                onClick = {
-                                    onSelectLiveSource(idx)
-                                    showSettingsSheet = false
-                                }
-                            )
-                            Text(label, style = MaterialTheme.typography.bodyMedium)
-                        }
+                    OutlinedButton(
+                        onClick = {
+                            showSettingsSheet = false
+                            showChangeServerSheet = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Change Server (${playbackState.sourceLabels.size} sources)")
                     }
                 }
                 Spacer(modifier = Modifier.height(16.dp))

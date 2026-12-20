@@ -3,12 +3,16 @@ package com.example.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.football.DateChipOption
+import com.example.data.football.DateTimeCompat
+import com.example.data.football.MatchDetailPayload
 import com.example.data.football.FootballRepository
 import com.example.data.football.FootballSyncResult
 import com.example.data.local.ChannelWithStreams
 import com.example.data.local.FavoriteTeamEntity
 import com.example.data.local.FootballCompetitionEntity
 import com.example.data.local.FootballMatchEntity
+import com.example.data.local.FootballSyncStateEntity
 import com.example.data.local.LeagueStandingEntity
 import com.example.data.local.MatchHighlightEntity
 import com.example.data.local.MatchWithBroadcasts
@@ -24,12 +28,13 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.util.Calendar
+import java.util.TimeZone
 
 enum class FootballSectionTab(val label: String) {
-    LIVE("Live"),
+    LIVE("Live now"),
     TODAY("Today"),
     UPCOMING("Upcoming"),
+    RESULTS("Results"),
     STANDINGS("Standings"),
     HIGHLIGHTS("Highlights"),
     CHANNELS("Sports TV"),
@@ -45,21 +50,54 @@ class FootballViewModel(
     private val _selectedTab = MutableStateFlow(FootballSectionTab.TODAY)
     private val _selectedCompetition = MutableStateFlow("ALL")
     private val _sportsSearchQuery = MutableStateFlow("")
+    private val _selectedDateYyyyMmDd = MutableStateFlow(
+        DateTimeCompat.formatYyyyMmDd(System.currentTimeMillis(), TimeZone.getDefault())
+    )
     private val _isRefreshing = MutableStateFlow(false)
     private val _isLoadingStandings = MutableStateFlow(false)
     private val _statusMessage = MutableStateFlow<String?>(null)
     private val _standingsError = MutableStateFlow<String?>(null)
     private val _activeFootballChannel = MutableStateFlow<ChannelWithStreams?>(null)
+    private val _selectedMatchForDetail = MutableStateFlow<MatchWithBroadcasts?>(null)
+    private val _selectedMatchDetail = MutableStateFlow<MatchDetailPayload?>(null)
+    private val _isLoadingDetail = MutableStateFlow(false)
 
     val selectedTab: StateFlow<FootballSectionTab> = _selectedTab.asStateFlow()
     val selectedCompetition: StateFlow<String> = _selectedCompetition.asStateFlow()
     val sportsSearchQuery: StateFlow<String> = _sportsSearchQuery.asStateFlow()
+    val selectedDateYyyyMmDd: StateFlow<String> = _selectedDateYyyyMmDd.asStateFlow()
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
     val isLoadingStandings: StateFlow<Boolean> = _isLoadingStandings.asStateFlow()
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
     val standingsError: StateFlow<String?> = _standingsError.asStateFlow()
     val activeFootballChannel: StateFlow<ChannelWithStreams?> = _activeFootballChannel.asStateFlow()
+    val selectedMatchForDetail: StateFlow<MatchWithBroadcasts?> = _selectedMatchForDetail.asStateFlow()
+    val selectedMatchDetail: StateFlow<MatchDetailPayload?> = _selectedMatchDetail.asStateFlow()
+    val isLoadingDetail: StateFlow<Boolean> = _isLoadingDetail.asStateFlow()
     val isSupabaseConfigured: Boolean = footballRepository.isSupabaseConfigured()
+
+    val effectiveTimeZone: StateFlow<TimeZone> = settingsRepository.settingsFlow
+        .map { DateTimeCompat.resolveTimeZone(it.preferredFootballTimezone) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TimeZone.getDefault())
+
+    val timezonePreference: StateFlow<String> = settingsRepository.settingsFlow
+        .map { it.preferredFootballTimezone }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "DEVICE")
+
+    val reminderOffsetMinutes: StateFlow<Int> = settingsRepository.settingsFlow
+        .map { it.reminderOffsetMinutes }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 15)
+
+    val dateStrip: StateFlow<List<DateChipOption>> = effectiveTimeZone
+        .map { tz -> DateTimeCompat.buildDateStrip(System.currentTimeMillis(), tz) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            DateTimeCompat.buildDateStrip()
+        )
+
+    val syncState: StateFlow<FootballSyncStateEntity?> = footballRepository.observeSyncState()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val competitions: StateFlow<List<FootballCompetitionEntity>> = footballRepository.observeCompetitions()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -83,26 +121,40 @@ class FootballViewModel(
         .map { list -> list.count { it.match.status == "LIVE" || it.match.status == "HALFTIME" } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    val nextScheduledKickoffMs: StateFlow<Long?> = allMatches
+        .map { list ->
+            val now = System.currentTimeMillis()
+            list.filter { it.match.status == "SCHEDULED" && it.match.kickoffEpochMs > now }
+                .minOfOrNull { it.match.kickoffEpochMs }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val filteredMatches: StateFlow<List<MatchWithBroadcasts>> = combine(
         allMatches,
         _selectedTab,
-        favoriteTeamIds,
-        _sportsSearchQuery
-    ) { matches, tab, favIds, query ->
-        val (dayStart, dayEnd) = localDayBoundsMs()
+        _selectedDateYyyyMmDd,
+        effectiveTimeZone,
+        combine(favoriteTeamIds, _sportsSearchQuery) { a, b -> a to b }
+    ) { matches, tab, selectedDate, tz, (favIds, query) ->
+        val (dayStart, dayEnd) = DateTimeCompat.dayBoundsMs(selectedDate, tz)
+        val todayKey = DateTimeCompat.formatYyyyMmDd(System.currentTimeMillis(), tz)
+        val isViewingToday = selectedDate == todayKey
         val q = query.trim().lowercase()
+
         val byTab = when (tab) {
             FootballSectionTab.LIVE -> matches.filter {
-                it.match.status == "LIVE" || it.match.status == "HALFTIME"
+                it.match.status == "LIVE" || it.match.status == "HALFTIME" || it.match.status == "INTERRUPTED"
             }
             FootballSectionTab.TODAY -> matches.filter {
                 it.match.kickoffEpochMs in dayStart..dayEnd ||
-                    it.match.status == "LIVE" ||
-                    it.match.status == "HALFTIME"
+                    (isViewingToday && (it.match.status == "LIVE" || it.match.status == "HALFTIME"))
             }
             FootballSectionTab.UPCOMING -> matches.filter {
                 it.match.status == "SCHEDULED" && it.match.kickoffEpochMs >= System.currentTimeMillis() - 600_000L
-            }
+            }.sortedBy { it.match.kickoffEpochMs }
+            FootballSectionTab.RESULTS -> matches.filter {
+                it.match.status == "FINISHED" || it.match.status == "CANCELLED" || it.match.status == "POSTPONED"
+            }.sortedByDescending { it.match.kickoffEpochMs }
             FootballSectionTab.MY_TEAMS -> matches.filter {
                 it.match.homeTeamId in favIds || it.match.awayTeamId in favIds
             }
@@ -112,7 +164,8 @@ class FootballViewModel(
         else byTab.filter {
             it.match.homeTeamName.lowercase().contains(q) ||
                 it.match.awayTeamName.lowercase().contains(q) ||
-                it.match.competitionName.lowercase().contains(q)
+                it.match.competitionName.lowercase().contains(q) ||
+                (it.match.venue?.lowercase()?.contains(q) == true)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -170,18 +223,43 @@ class FootballViewModel(
         }
     }
 
+    fun selectDate(yyyyMmDd: String) {
+        _selectedDateYyyyMmDd.value = yyyyMmDd
+        _selectedTab.value = FootballSectionTab.TODAY
+        refreshAll(targetDate = yyyyMmDd)
+    }
+
+    fun toggleTimezonePreference() {
+        val next = if (timezonePreference.value == "Africa/Kampala") "DEVICE" else "Africa/Kampala"
+        viewModelScope.launch {
+            settingsRepository.setPreferredFootballTimezone(next)
+            val tz = DateTimeCompat.resolveTimeZone(next)
+            val todayForTz = DateTimeCompat.formatYyyyMmDd(System.currentTimeMillis(), tz)
+            _selectedDateYyyyMmDd.value = todayForTz
+        }
+    }
+
+    fun resetFilters() {
+        _selectedCompetition.value = "ALL"
+        _sportsSearchQuery.value = ""
+        _selectedDateYyyyMmDd.value = DateTimeCompat.formatYyyyMmDd(System.currentTimeMillis(), effectiveTimeZone.value)
+        if (_selectedTab.value == FootballSectionTab.LIVE || _selectedTab.value == FootballSectionTab.MY_TEAMS) {
+            _selectedTab.value = FootballSectionTab.TODAY
+        }
+    }
+
     fun updateSearchQuery(query: String) {
         _sportsSearchQuery.value = query
     }
 
-    fun refreshAll() {
+    fun refreshAll(targetDate: String? = _selectedDateYyyyMmDd.value) {
         if (_isRefreshing.value) return
         viewModelScope.launch {
             _isRefreshing.value = true
             _statusMessage.value = null
-            when (val res = footballRepository.refreshAllFootballAndSports()) {
+            when (val res = footballRepository.refreshAllFootballAndSports(targetDate, effectiveTimeZone.value)) {
                 is FootballSyncResult.Success -> {
-                    _statusMessage.value = "Updated ${res.matchCount} fixtures & ${res.sportsChannelCount} sports channels"
+                    _statusMessage.value = "Synced ${res.matchCount} matches & ${res.sportsChannelCount} sports channels"
                 }
                 is FootballSyncResult.PartialOrError -> {
                     _statusMessage.value = res.message
@@ -207,15 +285,38 @@ class FootballViewModel(
         }
     }
 
+    fun openMatchDetail(item: MatchWithBroadcasts) {
+        _selectedMatchForDetail.value = item
+        _selectedMatchDetail.value = null
+        _isLoadingDetail.value = true
+        viewModelScope.launch {
+            _selectedMatchDetail.value = footballRepository.getOrFetchMatchDetails(item.match)
+            _isLoadingDetail.value = false
+        }
+    }
+
+    fun closeMatchDetail() {
+        _selectedMatchForDetail.value = null
+        _selectedMatchDetail.value = null
+        _isLoadingDetail.value = false
+    }
+
     fun toggleFavoriteTeam(teamId: String, teamName: String, badgeUrl: String?) {
         viewModelScope.launch {
             footballRepository.toggleFavoriteTeam(teamId, teamName, badgeUrl)
         }
     }
 
-    fun toggleMatchReminder(match: FootballMatchEntity) {
+    fun toggleMatchReminder(match: FootballMatchEntity, minutesBefore: Int? = null) {
+        val lead = minutesBefore ?: reminderOffsetMinutes.value
         viewModelScope.launch {
-            footballRepository.toggleMatchReminder(match)
+            footballRepository.toggleMatchReminder(match, lead)
+        }
+    }
+
+    fun setDefaultReminderOffset(minutes: Int) {
+        viewModelScope.launch {
+            settingsRepository.setReminderOffsetMinutes(minutes)
         }
     }
 
@@ -229,18 +330,6 @@ class FootballViewModel(
 
     fun clearStatusMessage() {
         _statusMessage.value = null
-    }
-
-    private fun localDayBoundsMs(): Pair<Long, Long> {
-        val cal = Calendar.getInstance()
-        cal.set(Calendar.HOUR_OF_DAY, 0)
-        cal.set(Calendar.MINUTE, 0)
-        cal.set(Calendar.SECOND, 0)
-        cal.set(Calendar.MILLISECOND, 0)
-        val start = cal.timeInMillis
-        cal.add(Calendar.DAY_OF_MONTH, 1)
-        val end = cal.timeInMillis - 1L
-        return start to end
     }
 
     class Factory(

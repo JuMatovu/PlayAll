@@ -1,6 +1,7 @@
 package com.example.playback
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -16,9 +17,8 @@ import androidx.media3.session.MediaSessionService
 import com.example.MainActivity
 
 /**
- * Single owner of the active ExoPlayer & MediaSession for PlayAll.
- * Handles audio focus, headphone/Bluetooth noisy disconnect, foreground notification,
- * and lock-screen / Bluetooth AVRCP transport actions.
+ * Single owner of the active ExoPlayer, MediaSession, and bounded rolling HLS TimeShift buffer
+ * for PlayAll. Handles audio focus, noisy disconnects, foreground notification, and lock-screen transport.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -33,10 +33,23 @@ class PlaybackService : MediaSessionService() {
         @Volatile
         var activeTrackSelector: DefaultTrackSelector? = null
             private set
+
+        @Volatile
+        var timeShiftManagerInstance: HlsTimeShiftManager? = null
+            private set
+
+        fun getOrCreateTimeShiftManager(context: Context): HlsTimeShiftManager {
+            return timeShiftManagerInstance ?: synchronized(this) {
+                timeShiftManagerInstance ?: HlsTimeShiftManager(context.applicationContext).also {
+                    timeShiftManagerInstance = it
+                }
+            }
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
+        getOrCreateTimeShiftManager(this)
         val trackSelector = DefaultTrackSelector(this)
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("PlayAll-Android/1.0")
@@ -82,6 +95,7 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+            timeShiftManagerInstance?.clearBuffer()
             stopSelf()
         }
     }
@@ -89,6 +103,8 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         activePlayerInstance = null
         activeTrackSelector = null
+        timeShiftManagerInstance?.shutdown()
+        timeShiftManagerInstance = null
         mediaSession?.run {
             player.release()
             release()
